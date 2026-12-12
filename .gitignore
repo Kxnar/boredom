@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+/boredom.pyz
+/boredom/data/answers.txt
+/boredom/data/extra_answers.txt

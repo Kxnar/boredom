@@ -1,0 +1,48 @@
+planets|planet|solar system:Mercury,Mars,Venus,Saturn,Uranus,Jupiter,Neptune,Earth
+trees|tree:Ash,Elm,Beech,Willow,Spruce,Maple,Cedar,Oak,Yew
+chess|chess pieces|pieces:King,Queen,Bishop,Rook,Pawn,Knight
+clouds|cloud:Cirrus,Stratus,Cumulus,Altostratus,Nimbus,Cumulonimbus
+coffee|coffee drinks:Flat white,Latte,Cortado,Espresso,Macchiato,Mocha,Americano
+dances|dance:Salsa,Ballet,Tap,Swing,Waltz,Foxtrot,Tango,Rumba
+stones|gems|gemstones|jewels:Topaz,Ruby,Sapphire,Emerald,Opal,Amethyst,Diamond
+pasta|pastas:Shells,Penne,Spaghetti,Rigatoni,Fusilli,Linguine,Ravioli
+cards|playing cards:Jack,Ace,Queen,King,Joker,Ten
+moons|moon:Europa,Io,Titan,Phobos,Triton,Ganymede,Callisto
+rivers|river:Amazon,Nile,Danube,Seine,Thames,Mississippi,Volga
+currencies|currency|money:Pound,Real,Dollar,Euro,Yen,Franc,Rupee,Peso
+spices|spice:Clove,Cumin,Cinnamon,Paprika,Turmeric,Cardamom,Nutmeg
+herbs|herb:Sage,Basil,Rosemary,Thyme,Oregano,Parsley,Dill
+flowers|flower:Iris,Lily,Daisy,Rose,Tulip,Poppy,Orchid,Peony
+breads|bread:Rye,Pita,Baguette,Naan,Sourdough,Focaccia,Ciabatta
+fonts|typefaces|font:Impact,Georgia,Helvetica,Arial,Verdana,Garamond,Calibri
+winds|wind:Trade,Mistral,Sirocco,Chinook,Santa Ana,Westerlies
+languages|programming languages|programming:Swift,Rust,Go,Ruby,Python,Java,Kotlin
+birds|bird:Crane,Swift,Robin,Swallow,Kingfisher,Sparrow,Heron
+cheese|cheeses:Brie,Gouda,Cheddar,Stilton,Manchego,Feta,Parmesan
+sharks|shark:Hammerhead,Tiger,Bull,Great white,Whale,Mako,Basking
+ball|balls|before ball:Foot,Basket,Base,Volley,Cannon,Disco,Snow,Cue
+house|houses|before house:Green,Light,Doll,Tree,Club,Dog,Farm,Opera
+board|boards|before board:Key,Skate,Surf,Black,Cup,Snow,Card,Score
+book|books|before book:Note,Text,Hand,Year,Face,Cook,Sketch,Play
+paper|before paper:Wall,Sand,News,Wrapping,Graph,Tissue,Toilet
+cake|cakes|before cake:Pan,Cheese,Cup,Carrot,Wedding,Chocolate,Sponge
+fish|before fish:Star,Gold,Cat,Jelly,Sword,Clown,Blow
+rain|after rain:Bow,Coat,Drop,Forest,Storm,Water,Cloud
+fire|after fire:Fly,Place,Cracker,Wall,Wood,Truck,Works
+sun|after sun:Flower,Light,Screen,Burn,Shine,Set,Rise
+time|before time:Bed,Day,Night,Half,Over,Prime,Spare
+light|before light:Moon,Spot,Flash,Traffic,Day,Street,Candle
+blue|after blue:Berry,Print,Jay,Bell,Tooth,Jeans,Sky
+sea|after sea:Horse,Shell,Gull,Weed,Shore,Food,Lion
+keys|keyboard keys|keyboard:Return,Shift,Escape,Space,Tab,Control,Delete
+mountains|peaks|mountain:Everest,Kilimanjaro,Fuji,Denali,K2,Mont Blanc
+islands|island:Java,Bali,Sicily,Crete,Madagascar,Greenland,Borneo
+metals|metal:Lead,Iron,Gold,Silver,Tin,Copper,Zinc,Nickel
+shapes|shapes in geometry|geometric shapes:Circle,Square,Triangle,Oval,Hexagon,Rectangle
+instruments|musical instruments:Triangle,Bass,Horn,Violin,Flute,Drum,Trumpet
+zodiac|star signs|zodiac signs:Taurus,Leo,Cancer,Aries,Virgo,Libra,Pisces,Gemini
+lengths|length|units|measurements|units of measurement:Foot,Yard,Inch,Metre,Mile,Furlong
+hats|hat:Bowler,Top,Fedora,Beanie,Beret,Sombrero
+nuts|nut:Almond,Walnut,Cashew,Hazelnut,Pecan,Pistachio
+berries|berry:Strawberry,Blueberry,Blackberry,Cranberry,Gooseberry,Raspberry
+rainbow|colours|colors|rainbow colours:Red,Orange,Yellow,Green,Blue,Indigo,Violet
