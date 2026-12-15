@@ -335,7 +335,12 @@ def main():
     if args.attempts and kind != "five":
         parser.error("--attempts is for Five")
     try:
-        app = App(
+        app_type = App
+        if os.getenv("SSH_CONNECTION") == "1":
+            from .history_ui import ArchiveApp
+
+            app_type = ArchiveApp
+        app = app_type(
             seed,
             kind,
             shared=args.seed is not None,

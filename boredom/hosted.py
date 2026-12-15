@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from . import settings as prefs
-from .app import KINDS, App, fresh
+from .app import KINDS, fresh
 from .games import GAMES, Game
+from .history_ui import ArchiveApp
+from .remix import Remix
 from .screen import LOGO
 
 CATEGORIES = ("overall", *KINDS)
@@ -30,7 +32,7 @@ class Attempt:
         return max(0, (time.time_ns() // 1_000_000 - self.started_at_ms) / 1000)
 
 
-class HostedApp(App):
+class HostedApp(ArchiveApp):
     hosted = True
     command = ""
 
@@ -193,6 +195,8 @@ class HostedApp(App):
             self.running = False
         elif self.locked or k in ("#", "copy"):
             return
+        elif self.modal == "archive" or isinstance(self.game, Remix):
+            super().key(k)
         elif self.modal == "failed":
             if k in ("enter", "r"):
                 self.modal = "starting"
@@ -315,7 +319,12 @@ class HostedApp(App):
             s.center(row + 4, "Practice results are not saved.", "m")
         s.bar(
             row + 6,
-            [("Enter", "play", "enter"), ("f", "practice", "f"), ("?", "help", "?")],
+            [
+                ("Enter", "play", "enter"),
+                ("f", "practice", "f"),
+                ("a", "archive", "a"),
+                ("?", "help", "?"),
+            ],
         )
         s.bar(
             row + 8,
@@ -407,7 +416,7 @@ class HostedApp(App):
                 "Ranked timers keep running on every screen.",
                 "Disconnecting forfeits unfinished ranked games.",
                 "",
-                "Press f to practise the selected game.",
+                "Press a for the calendar or f for practice.",
                 "Practice scores never count towards rankings.",
                 "Press l for ranks or p for your statistics.",
                 "Use ← → to browse each leaderboard.",

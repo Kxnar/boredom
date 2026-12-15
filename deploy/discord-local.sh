@@ -3,6 +3,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 state=worker/.wrangler/arcade
+if [[ ${1:-} == --activity ]]; then
+    if [[ ! -x activity/node_modules/.bin/esbuild ]]; then
+        npm ci --prefix activity
+    fi
+    npm run build --prefix activity
+    if [[ -z ${DISCORD_CLIENT_SECRET:-} ]]; then
+        read -rsp 'Discord OAuth2 client secret (hidden): ' DISCORD_CLIENT_SECRET
+        echo
+    fi
+    [[ -n $DISCORD_CLIENT_SECRET ]] || { echo 'Missing OAuth2 client secret.' >&2; exit 1; }
+    export DISCORD_CLIENT_SECRET
+elif [[ $# != 0 ]]; then
+    echo "Usage: $0 [--activity]" >&2
+    exit 2
+fi
 if [[ ! -x discord_bot/.venv/bin/python ]]; then
     echo "Install the bot's virtual environment first. See deploy/README.md." >&2
     exit 1

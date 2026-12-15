@@ -1,5 +1,6 @@
 """Offline bot tests. Run with python -m unittest discord_bot.check."""
 
+import json
 import os
 import time
 import unittest
@@ -8,13 +9,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
+from boredom import archive
 from boredom.games import Game
 from boredom.puzzles import square
 
-from .__main__ import Boredom, Move, Panel
-from .arcade import Round, Unavailable, Worker, comparison
+from .__main__ import SHORTCUTS, Boredom, Menu, Move, Panel, show_archive
+from .activity import Activity
+from .arcade import Arcade, Round, Unavailable, Worker, comparison
 from .boards import TITLES, yesterday
+from .preview import Practice
 
 
 def solution(g):
@@ -93,7 +99,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
         definitions = group.to_dict(tree)["options"]
         self.assertEqual(
             {o["name"] for o in definitions},
-            {"play", "ssh", "compare", "ranks", "answers"},
+            {"play", "ssh", "compare", "ranks", "answers", "archive"},
         )
         self.assertEqual(len(definitions[0]["options"][0]["choices"]), 7)
 
@@ -128,6 +134,193 @@ class Games(unittest.IsolatedAsyncioTestCase):
         await modal.on_submit(interaction)
         self.assertEqual(self.worker.post.await_count, 3)
         self.assertIsNone(interaction.edit_original_response.await_args.kwargs["view"])
+
+    async def test_shortcuts(self):
+        client = discord.Client(intents=discord.Intents.none())
+        tree = discord.app_commands.CommandTree(client)
+        guild = discord.Object(id=13)
+        group = Boredom(self.worker)
+        group.register(tree, guild)
+        self.assertIn("arcade", [cmd.name for cmd in tree.get_commands(guild=guild)])
+        self.assertNotIn("wend", SHORTCUTS)
+        for name, kind in {
+            "tango": "binary",
+            "binairo": "binary",
+            "queens": "crowns",
+            "zip": "circuit",
+            "patchwork": "patches",
+            "sumbreak": "fusion",
+            "wordle": "five",
+            "mini-sudoku": "sudoku",
+        }.items():
+            self.assertEqual(SHORTCUTS[name], kind)
+        event = SimpleNamespace(
+            user=SimpleNamespace(id=123), channel_id=77, response=AsyncMock(), data={}
+        )
+        event.response.launch_activity.return_value = SimpleNamespace(activity_id="i-1")
+        event.data["name"] = "boredom"
+        await tree.get_command("boredom", guild=guild).callback(event)
+        menu = event.response.send_message.await_args.kwargs["view"]
+        self.assertIsInstance(menu, Menu)
+        self.assertEqual(
+            [b.label for b in menu.children], [*TITLES.values(), "Archive"]
+        )
+        group.activity = Activity(group.arcade, 1, 13, "secret", "bot")
+        for name, kind in {"boredom": None, **SHORTCUTS}.items():
+            command = tree.get_command(name, guild=guild)
+            self.assertEqual(command.parameters, [])
+            event.data["name"] = name
+            await command.callback(event)
+            self.assertEqual(group.activity.pending[123][1:], ("i-1", "77", kind))
+        self.assertEqual(event.response.launch_activity.await_count, 1 + len(SHORTCUTS))
+        self.assertFalse(group.arcade.rounds)
+
+    async def test_activity_sessions(self):
+        # Fake only Discord OAuth and the remote score store. Exercise the
+        # real HTTP boundaries and the exact engine the live Activity uses.
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        app = web.Application()
+        app.router.add_post("/api/{action}", service.api)
+        service.remember(123, "i-1", 77, "binary")
+        service.remember(456, "i-1", 77, "five")
+        async with TestClient(TestServer(app)) as client:
+
+            async def post(action, data, key="", status=200):
+                response = await client.post(
+                    "/api/" + action,
+                    json=data,
+                    headers={"Authorization": "Bearer " + key},
+                )
+                self.assertEqual(response.status, status)
+                if status == 200:
+                    return await response.json()
+
+            await post("open", {"game": "five"}, status=401)
+            first_ticket = ""
+            for uid, kind in [(123, "binary"), (456, "five"), (789, None)]:
+                service.discord = AsyncMock(
+                    side_effect=[{"access_token": "token"}, {"id": str(uid)}]
+                )
+                auth = await post(
+                    "auth", {"code": "mock", "instance": "i-1", "user_id": 777}
+                )
+                ticket = auth["ticket"]
+                self.assertEqual(service.sessions[ticket].uid, uid)
+                self.assertEqual(auth.get("game"), kind)
+                if kind is None:
+                    await post("open", {"game": "five"}, ticket, 403)
+                    service.discord = AsyncMock(
+                        return_value={
+                            "location": {"guild_id": "99"},
+                            "instance_id": "i-1",
+                            "users": ["789"],
+                        }
+                    )
+                    await post("launch", {}, ticket, 403)
+                    service.discord.return_value["location"]["guild_id"] = "13"
+                    self.assertEqual(await post("launch", {}, ticket), {"game": None})
+                    continue
+                self.assertEqual(await post("launch", {}, ticket), {})
+                state = await post("open", {"game": kind}, ticket)
+                self.assertEqual(state["kind"], kind)
+                self.assertTrue(
+                    {
+                        "seed",
+                        "answer",
+                        "solution",
+                        "player_id",
+                        "attempt_id",
+                    }.isdisjoint(state)
+                )
+                active = service.arcade.rounds[uid, kind]
+                self.assertNotIn(active.game.seed, json.dumps(state))
+                payload = {
+                    "day": state["day"],
+                    "game": kind,
+                    "revision": state["revision"],
+                    "move": solution(active.game),
+                }
+                if kind == "five":
+                    await post("move", payload, first_ticket, 409)
+                    self.assertFalse(active.game.done)
+                else:
+                    first_ticket = ticket
+                state = await post("move", payload, ticket)
+                self.assertEqual(state["outcome"], "won")
+                self.assertTrue(state["saved"])
+                await post("move", payload, ticket, 409)
+            service.sessions[first_ticket].expires = 0
+            await post("scores", {}, first_ticket, 401)
+
+    async def test_activity_all_games(self):
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        for kind in TITLES:
+            state = json.loads((await service.play(77, "open", {"game": kind})).text)
+            active = service.arcade.rounds[77, kind]
+            self.assertFalse(state["outcome"])
+            if kind == "patches":
+                self.assertTrue(
+                    all(
+                        label[1] in {"square", "wide", "tall"}
+                        for label in state["labels"].values()
+                    )
+                )
+            for token in solution(active.game).split():
+                data = {
+                    "game": kind,
+                    "day": state["day"],
+                    "revision": state["revision"],
+                    "move": token,
+                }
+                state = json.loads((await service.play(77, "move", data)).text)
+            self.assertTrue(state["saved"])
+            self.assertEqual(state["outcome"], "won")
+
+    async def test_archive_chat_calendar_and_activity_share_unranked_board(self):
+        day = "2026-12-04"
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        daily = await service.arcade.open(42, "crowns")
+        self.enterContext(
+            patch.object(archive, "calendar_days", return_value={day: ["crowns"]})
+        )
+        self.enterContext(patch.object(archive, "lookup", return_value=[1, 3, 0, 2]))
+        service.arcade.worker.post = AsyncMock(
+            side_effect=AssertionError("ranking request")
+        )
+        click = SimpleNamespace(
+            type=discord.InteractionType.component,
+            user=SimpleNamespace(id=42),
+            response=AsyncMock(),
+            edit_original_response=AsyncMock(),
+        )
+        await show_archive(click, service.arcade)
+        calendar = click.response.edit_message.await_args.kwargs["view"]
+        pick = next(b for b in calendar.children[5:] if not b.disabled)
+        self.assertEqual(pick.label, "Fri 4")
+        await pick.callback(click)
+        choices = click.response.edit_message.await_args.kwargs["view"]
+        await choices.children[0].callback(click)
+        panel = click.edit_original_response.await_args.kwargs["view"]
+        self.assertIn("Unranked", panel.game.content())
+        self.assertTrue(service.arcade.current(daily))
+        payload = {
+            "game": "crowns",
+            "day": day,
+            "revision": 0,
+            "replay": panel.game.replay,
+            "move": solution(panel.game.game),
+        }
+        result = json.loads((await service.play(42, "move", payload)).text)
+        self.assertEqual(result["outcome"], "won")
+        self.assertFalse(result["saved"])
+        self.assertFalse(daily.game.done)
+        self.assertNotIn("solution", result)
+        await service.play(42, "replay", payload)
+        with self.assertRaises(Unavailable):
+            await service.play(42, "move", payload)
+        with self.assertRaises(Unavailable):
+            await service.play(43, "move", payload)
+        self.assertTrue(service.arcade.current(daily))
 
     def test_comparison(self):
         data = {

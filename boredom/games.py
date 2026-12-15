@@ -27,7 +27,7 @@ GAMES = {
     "patches": (
         "Patchwork",
         "Cut the grid into boxes",
-        "Cover the board with non-overlapping rectangles.|Each needs exactly one clue giving its area.|Follow the clue outline or > wide ^ tall = square.|Choose opposite corners or drag across a box.|Select a finished box to remove it.",
+        "Cover the board with non-overlapping rectangles.|Each needs exactly one clue giving its area.|Match the outline. ▭ wide, ▯ tall, □ square.|Choose opposite corners or drag across a box.|Select a finished box to remove it.",
     ),
     "sudoku": (
         "Mini Sudoku",
@@ -87,6 +87,10 @@ class Stroke:
 
 class Game:
     def __init__(self, kind, seed, options=None):
+        self._setup(kind, seed, options)
+        self._generate(kind, seed, self.n)
+
+    def _setup(self, kind, seed, options):
         self.options = defaults(kind) | (options or {})
         self.n = self.options["size"]
         self.hard = self.options["difficulty"] == "Hard"
@@ -94,7 +98,6 @@ class Game:
         self.elapsed = 0
         self.pencil = {}
         self.checked = set()
-        n = self.n
         self.kind = kind
         self.seed = seed
         self.pos = 0
@@ -110,6 +113,8 @@ class Game:
         self.path = []
         self.board = [0] * (self.n**2)
         self.links = {}
+
+    def _generate(self, kind, seed, n):
         rng = p.seeded(seed, kind)
         if kind in ("binary", "sudoku"):
             self.board, self.solution, self.links = p.fill_grid(

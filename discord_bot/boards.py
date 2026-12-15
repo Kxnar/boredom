@@ -4,16 +4,19 @@ import re
 from datetime import timedelta
 
 from boredom.games import GAMES, Game
-from boredom.puzzles import feedback, square
+from boredom.puzzles import feedback, patch_label, square
+from boredom.remix import WORDS
 from boredom.settings import PUBLIC
 
 TITLES = {kind: GAMES[kind][0] for kind in PUBLIC}
 TILES = "⬛🟨🟩"
 HELP = {
+    **WORDS,
+    "trails": "Trace words horizontally or vertically. Use A1 B1 B2 for a path. Lowercase letters are used.",
     "binary": "Equal 1s and 2s per line. No triples. = same, × opposite, * fixed. Use A1=2 B1=1 or 0 to erase.",
     "crowns": "One crown (+) per letter, row and column. No touching. A1 places a crown, B2=x marks, C3=0 clears.",
     "circuit": "Cover every cell in checkpoint order. Avoid walls. @ is your head. Enter directions like RDDLU.",
-    "patches": "One clue per rectangle. Match area and shape (> wide, ^ tall, = square). Enter A1:B3 or A1 to remove.",
+    "patches": "Match each number's area and outline (▭ wide, ▯ tall, □ square). Enter A1:B3 or A1 to remove.",
     "sudoku": "Use 1–6 once per row, column and box. * fixed. Enter A1=4 C3=6 or 0 to erase.",
     "fusion": "Merge matching neighbours or use ×2. Enter A1:B1 to move the first tile onto the second. Finish with one.",
     "five": "Guess a five-letter word. 🟩 right spot · 🟨 wrong spot · ⬛ absent. Six guesses.",
@@ -26,6 +29,9 @@ def moves(game, text):
     text = text.strip().upper()
     game.note = ""
     invalid = "Check the move format below."
+    if kind in WORDS:
+        game.guess(text)
+        return
     if kind == "five":
         if not re.fullmatch("[A-Z]{5}", text):
             game.note = "Enter five letters."
@@ -49,15 +55,19 @@ def moves(game, text):
         return
 
     def cell(coord):
-        col, row = ord(coord[0]) - 65, int(coord[1]) - 1
+        col, row = ord(coord[0]) - 65, int(coord[1:]) - 1
         if not (0 <= col < n and 0 <= row < n):
             raise ValueError
         return row * n + col
 
     for token in text.replace(",", " ").split():
         try:
-            if kind in ("binary", "sudoku", "crowns"):
-                match = re.fullmatch(r"([A-G][1-7])(?:=([0-6X]))?", token)
+            if kind == "trails":
+                if not re.fullmatch("[A-H][1-8]", token):
+                    raise ValueError
+                game.cell(cell(token))
+            elif kind in ("binary", "sudoku", "crowns"):
+                match = re.fullmatch(r"([A-P](?:1[0-6]|[1-9]))(?:=([0-6X]))?", token)
                 if not match:
                     raise ValueError
                 coord, digit = match.groups()
@@ -71,7 +81,9 @@ def moves(game, text):
                     raise ValueError
                 game.set_cell(cell(coord), int(digit))
             else:
-                if not re.fullmatch(r"[A-F][1-6](?::[A-F][1-6])?", token):
+                if not re.fullmatch(
+                    r"[A-P](?:1[0-6]|[1-9])(?::[A-P](?:1[0-6]|[1-9]))?", token
+                ):
                     raise ValueError
                 pair = list(map(cell, token.split(":")))
                 if len(pair) == 1:
@@ -96,6 +108,8 @@ def moves(game, text):
 
 
 def grid(g):
+    if g.kind in WORDS:
+        return "```\n" + "\n".join(g.prompt()).replace("`", "’") + "\n```"
     if g.kind == "five":
         rows = [
             " ".join(TILES[v] for v in feedback(g.answer, w)) + f"  `{w}`"
@@ -113,12 +127,16 @@ def grid(g):
 
     def label(i):
         v = g.board[i]
+        if g.kind == "trails":
+            if i in g.path:
+                return f"[{v}]"
+            return v.lower() if any(i in path for path in g.found) else v
         if g.kind == "crowns":
             return chr(65 + g.regions[i]) + (".x+"[v]) + ("!" if i in errors else "")
         if g.kind == "patches":
             if i in pieces:
                 return pieces[i]
-            return "{}{}".format(*g.labels[i]) if i in g.labels else "·"
+            return patch_label(g.labels[i]) if i in g.labels else "·"
         if g.kind == "circuit":
             if i == g.path[-1]:
                 return "@"
@@ -139,11 +157,12 @@ def grid(g):
             return "│" if delta == 1 else "─"
         return " "
 
-    lines = ["  " + " ".join(chr(65 + col).center(3) for col in range(n))]
+    digits = len(str(n))
+    lines = [" " * (digits + 1) + " ".join(chr(65 + col).center(3) for col in range(n))]
     for row in range(n):
         cells = range(row * n, (row + 1) * n)
         lines.append(
-            f"{row + 1} "
+            f"{row + 1:>{digits}} "
             + "".join(
                 label(i).center(3) + (border(i, 1) if i % n < n - 1 else "")
                 for i in cells
@@ -155,7 +174,10 @@ def grid(g):
                 for i in cells
             )
             if edges.strip():
-                lines.append("  " + edges)
+                lines.append(" " * (digits + 1) + edges)
+    if g.kind == "trails":
+        found = g.found_words()
+        lines.append("  ".join(w if w in found else "·" * len(w) for w in g.words))
     return "```\n" + "\n".join(lines) + "\n```"
 
 

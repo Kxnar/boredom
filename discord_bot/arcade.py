@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from boredom import archive
 from boredom.games import Game
+from boredom.remix import open_game
 
 from .boards import HELP, TILES, TITLES, grid, moves
 
@@ -97,16 +99,28 @@ class Round:
     saved: bool = False
     revision: int = 0
 
+    @property
+    def replay(self):
+        return self.request.get("replay")
+
+    @property
+    def key(self):
+        return (self.user_id, "archive" if self.replay else self.game.kind)
+
     def content(self):
         g = self.game
-        title = f"**{TITLES[g.kind]}** · {self.request['day']} UTC · `{self.alias}`"
+        if self.replay:
+            title = f"**{archive.TITLES[g.kind]}** · {self.request['day']} PT · Remix · Unranked"
+        else:
+            title = f"**{TITLES[g.kind]}** · {self.request['day']} UTC · `{self.alias}`"
         if g.done:
             state = f"**{g.done}** · {clock(self.elapsed)}"
-            state += (
-                " · Saved"
-                if self.saved
-                else " · Save pending. Run /boredom play again to retry."
-            )
+            if not self.replay:
+                state += (
+                    " · Saved"
+                    if self.saved
+                    else " · Save pending. Run /arcade play again to retry."
+                )
         else:
             state = (g.note + "\n" if g.note else "") + HELP[g.kind]
         return f"{title}\n{grid(g)}\n{state}"
@@ -114,7 +128,7 @@ class Round:
     def apply(self, text):
         if self.game.done:
             return
-        if text == "undo" and self.game.kind != "five":
+        if text == "undo" and not self.game.typing:
             self.game.undo()
         else:
             moves(self.game, text)
@@ -124,7 +138,7 @@ class Round:
 
     async def save(self, worker):
         g = self.game
-        if not g.done or self.saved:
+        if self.replay or not g.done or self.saved:
             return
         await worker.post(
             "attempts/finish",
@@ -147,9 +161,20 @@ class Arcade:
 
     def current(self, game):
         return (
-            self.rounds.get((game.user_id, game.game.kind)) is game
-            and time.monotonic() - game.started < 3600
+            self.rounds.get(game.key) is game and time.monotonic() - game.started < 3600
         )
+
+    async def replay(self, uid, kind, day):
+        # Keep at most one archive board per player, independent of every daily.
+        try:
+            game = await asyncio.to_thread(open_game, day, kind)
+        except ValueError as exc:
+            raise Unavailable("That date or puzzle is unavailable.") from exc
+        self.rounds = {k: r for k, r in self.rounds.items() if self.current(r)}
+        request = {"day": day, "replay": uuid.uuid4().hex}
+        active = Round(uid, game, "Archive", request, time.monotonic())
+        self.rounds[active.key] = active
+        return active
 
     async def open(self, uid, kind):
         day = utcnow().date().isoformat()
@@ -168,7 +193,7 @@ class Arcade:
             snap = await self.worker.post("session", player)
             if kind in snap["attempts"]:
                 raise Unavailable(
-                    f"Daily attempt used for `{snap['alias']}`. Check /boredom ranks."
+                    f"Daily attempt used for `{snap['alias']}`. Check /arcade ranks."
                 )
             game = await asyncio.to_thread(Game, kind, self.worker.daily_seed(day))
             request = player | {

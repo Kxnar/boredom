@@ -11,6 +11,7 @@ StateDirectory=boredom
 StateDirectoryMode=0700
 UMask=0077
 Environment=BOREDOM_LISTEN=:22
+Environment=BOREDOM_HISTORY=/var/lib/boredom-archive/answers.db
 EnvironmentFile=-/etc/boredom/ssh.env
 ExecStart=/opt/boredom/boredom-ssh -listen ${BOREDOM_LISTEN} -host-key /var/lib/boredom/host_ed25519 -archive /opt/boredom/boredom.pyz -python /usr/bin/python3
 Restart=on-failure

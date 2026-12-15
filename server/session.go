@@ -157,6 +157,9 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 		"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=xterm-256color",
 		"HOME=" + home, "XDG_CONFIG_HOME=" + home, "SSH_CONNECTION=1",
 	}
+	if history := os.Getenv("BOREDOM_HISTORY"); history != "" {
+		cmd.Env = append(cmd.Env, "BOREDOM_HISTORY="+history)
+	}
 	var control net.Conn
 	if g.rank != nil {
 		conn, child, err := controlPair()

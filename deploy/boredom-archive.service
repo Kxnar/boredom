@@ -1,0 +1,20 @@
+[Unit]
+Description=Update boredom solution archive
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/boredom
+User=boredom
+Group=boredom
+StateDirectory=boredom-archive
+StateDirectoryMode=0750
+UMask=0027
+Environment=BOREDOM_HISTORY=/var/lib/boredom-archive/answers.db
+Environment=PYTHONPATH=/opt/boredom/boredom.pyz
+ExecStart=/usr/bin/python3 -B -m boredom.collect
+TimeoutStartSec=2h
+ProtectSystem=strict
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true

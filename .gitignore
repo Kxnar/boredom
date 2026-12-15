@@ -14,3 +14,5 @@ __pycache__/
 /deploy/ssh.env
 /deploy/discord.env
 /deploy/boredom-ssh
+
+/.archive/

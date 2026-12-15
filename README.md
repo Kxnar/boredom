@@ -20,4 +20,4 @@ and `./deploy/local.sh`. In another terminal, run `ssh -p 2222 localhost`.
 
 You'll need an SSH key. If you don't have one, run `ssh-keygen -t ed25519` first.
 
-You can also [play in Discord](deploy/README.md#discord) with `/boredom play`.
+In [Discord](deploy/README.md#discord), use `/boredom` for the menu or `/tango` to jump into Binairo+.

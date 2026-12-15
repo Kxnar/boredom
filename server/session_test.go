@@ -29,7 +29,8 @@ assert os.isatty(0) and os.isatty(1) and os.isatty(2)
 assert os.environ['TERM'] == 'xterm-256color' and os.environ['SSH_CONNECTION']
 assert os.getcwd() == os.environ['HOME'] == os.environ['XDG_CONFIG_HOME']
 assert os.environ['LC_ALL'] == 'C.UTF-8'
-assert 'DISPLAY' not in os.environ and not any(k.startswith('BOREDOM_') for k in os.environ)
+assert 'DISPLAY' not in os.environ and {k for k in os.environ if k.startswith('BOREDOM_')} == {'BOREDOM_HISTORY'}
+assert os.path.isabs(os.environ['BOREDOM_HISTORY'])
 tty.setraw(0)
 if sys.argv[1:]:
     assert sys.argv[1:] == ['--hosted']
@@ -66,6 +67,7 @@ type arcadeTest struct {
 func startArcade(t *testing.T, rank *ranking, idle time.Duration) *arcadeTest {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("BOREDOM_HISTORY", filepath.Join(dir, "history.db"))
 	path := filepath.Join(dir, "probe.py")
 	mustSSH(t, os.WriteFile(path, []byte(probe), 0600))
 	g, err := newGame("python3", path, rank)

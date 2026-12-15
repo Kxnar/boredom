@@ -36,6 +36,36 @@ The same key keeps the same alias and history. Each game has one ranked
 attempt per UTC day. Leaving the board keeps its clock running, and
 disconnecting forfeits open attempts. Reconnect after midnight for the new set.
 
+## Puzzle archive
+
+Run `./deploy/archive-local.sh` once from this checkout on a Linux desktop
+with systemd, curl, Python 3.11+ and time zone data. It starts a background
+import and enables a user timer. The first pass takes about 20 minutes.
+Watch it with `journalctl --user -u boredom-archive.service -f`. To stop
+collection, run `systemctl --user disable --now boredom-archive.timer`
+and `systemctl --user stop boredom-archive.service`. For a single update
+without a timer, run `python3 -m boredom.collect`.
+
+Press **a** on the SSH dashboard, choose **Archive** in Discord or use
+`/arcade archive`. Pick a date, then a game. In SSH, use arrow keys to
+move, brackets to change months, braces to jump a year and Enter to
+select. Esc goes back. Replays are unranked and restart when reopened.
+
+The archive stores solution data from AWA Games for each numbered
+LinkedIn puzzle, starting with each game's first release. The arcade
+creates its own clues and layouts from the answers. Crossclimb uses
+jumbled rungs, Pinpoint hides a phrase and Sumbreak uses Fusion tiles.
+No original boards, illustrations or clue text are stored. New dates
+unlock at midnight Pacific time the following day. The ranked daily games
+still use their own UTC schedule.
+
+The timer checks hourly, including after missed runs. It fetches only
+missing entries. A source outage or format change can leave gaps. Check
+the journal for dates and game names. Both clients read the same SQLite
+file, `.archive/answers.db` locally or `/var/lib/boredom-archive/answers.db`
+on the VM. Back up this file with SQLite's backup command. Keep it private
+as it includes today's answers. The offline game does not need the archive.
+
 ## Discord
 
 1. Make a **dedicated** application at the [Discord Developer Portal](https://discord.com/developers/applications).
@@ -65,11 +95,23 @@ starts with fresh identities and scores unless you explicitly migrate both.
 
 | Command | Result |
 | --- | --- |
-| `/boredom play` | Choose a game. Move or Guess opens a private form. Spaces separate moves. Circuit also has arrows. |
-| `/boredom ssh` | Privately see your Discord alias and the SSH command when hosted. |
-| `/boredom ranks` | Post today's top ten, optionally for a single game. |
-| `/boredom compare friend:amber-7f32` | Post your wins and your friend's side by side. Supply `player` to compare any two aliases, including SSH aliases. |
-| `/boredom answers` | Privately show one solution for yesterday's puzzle after 01:00 UTC, when the last SSH session has expired. |
+| `/boredom` | Open the menu. Tap a puzzle to start or resume it. |
+| `/tango`, `/binairo`, `/binairoplus`, `/binairo-plus`, `/binary` | Binairo+ |
+| `/queens`, `/crowns` | Crowns |
+| `/zip`, `/circuit` | Circuit |
+| `/patches`, `/patchwork` | Patchwork |
+| `/sudoku`, `/minisudoku`, `/mini-sudoku` | Mini Sudoku |
+| `/fusion`, `/sumbreak`, `/sum-break` | Fusion |
+| `/five`, `/wordle` | Five. Choose the boredom app if another app also offers `/wordle`. |
+| `/arcade archive` | Pick a past date and play an unranked remix in chat. |
+| `/arcade play` | Use the private chat controls even when Activities are enabled. |
+| `/arcade ssh` | Show your Discord alias and the SSH command when hosted. |
+| `/arcade ranks` | Post today's top ten, optionally for a single game. |
+| `/arcade compare friend:amber-7f32` | Compare today's wins. Supply `player` to compare any two aliases, including SSH aliases. |
+| `/arcade answers` | Privately show yesterday's solution after 01:00 UTC, when the last SSH session has expired. |
+
+Discord reserves a [command with subcommands](https://docs.discord.com/developers/interactions/application-commands#subcommands-and-subcommand-groups).
+The old utilities moved to `/arcade` so `/boredom` works by itself.
 
 Discord IDs and SSH keys get separate pseudonymous profiles on the same
 leaderboard. Only successful Five attempts save the colour pattern, never
@@ -78,6 +120,50 @@ one hour. Reopen the same game if its buttons expire after 15 minutes.
 Restarting the bot loses unfinished boards, but saved scores remain.
 Run just one copy of the bot per application. Keep the seed secret, game
 archive and generator stable across the answer window.
+
+### Embedded Activity
+
+For a local practice preview without a Discord login, run the following
+from the repository root. Visit http://127.0.0.1:8878/ on the same machine.
+This separate demo uses throwaway puzzles and never writes ranked scores.
+
+```sh
+npm ci --prefix activity
+npm run build --prefix activity
+discord_bot/.venv/bin/python -m discord_bot.preview
+```
+
+The default launcher uses the chat picker. To enable the embedded board:
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications),
+   enable **Activities** for the same application, including the desired
+   mobile and desktop platforms. Under **OAuth2**, add `https://127.0.0.1`
+   as the [SDK redirect placeholder](https://docs.discord.com/developers/activities/building-an-activity).
+   Keep the bot's Interactions Endpoint URL blank.
+2. Start `./deploy/local.sh`. In another terminal run
+   `./deploy/discord-local.sh --activity` **instead of** the chat-only launcher.
+   Enter the OAuth2 client secret, server ID and bot token at the prompts.
+   Both secrets stay on the host.
+3. Give the Activity origin an HTTPS address. For a temporary test, run
+   `cloudflared tunnel --url http://127.0.0.1:8877` with cloudflared installed.
+   In Activities → URL Mappings, map prefix `/` to the generated
+   `*.trycloudflare.com` hostname. Only expose **8877**. The practice
+   preview, Wrangler and SSH are separate services. A new temporary tunnel
+   URL requires a new mapping.
+4. In Discord, try `/boredom`, then `/patchwork`. Authorize the `identify`
+   scope. Check that testers can use Activities in that channel. **TUI**
+   toggles the square, monospace layout on this device. Your board, clock
+   and chat controls share a single ranked attempt. Closing the Activity
+   leaves the clock running.
+
+For a permanent install, build the Activity on your development machine.
+Copy `activity/index.html` and the contents of `activity/dist/`
+into the matching paths under `/opt/boredom/activity/`
+on the VM. Preserve the `dist/` subdirectory. Set `DISCORD_CLIENT_SECRET`
+alongside the bot token in the root-only Discord environment file. Restart
+the bot, route a dedicated HTTPS hostname to `127.0.0.1:8877` via a reverse
+proxy or named tunnel and update the Discord URL mapping. Serve all paths
+from that origin, including `/api/`. Keep the Python archive and bot in sync.
 
 ## Public test
 
@@ -122,7 +208,7 @@ changes at a UTC day boundary after draining existing sessions.
 ./install.sh --build
 (cd server && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ../deploy/boredom-ssh .)
 ssh ubuntu@YOUR_VM 'mkdir -p ~/arcade/discord_bot'
-scp deploy/boredom-ssh boredom.pyz deploy/*.service ubuntu@YOUR_VM:arcade/
+scp deploy/boredom-ssh boredom.pyz deploy/*.service deploy/*.timer ubuntu@YOUR_VM:arcade/
 scp discord_bot/*.py discord_bot/requirements.txt ubuntu@YOUR_VM:arcade/discord_bot/
 ```
 
@@ -133,7 +219,7 @@ sudo useradd --system --user-group --home-dir /var/lib/boredom --shell /usr/sbin
 sudo install -d -m 0755 /opt/boredom
 sudo install -m 0755 boredom-ssh /opt/boredom/
 sudo install -m 0644 boredom.pyz /opt/boredom/
-sudo install -m 0644 boredom.service /etc/systemd/system/
+sudo install -m 0644 boredom.service boredom-archive.service boredom-archive.timer /etc/systemd/system/
 sudo install -d -m 0700 /etc/boredom
 ```
 
@@ -157,7 +243,8 @@ players from their saved stats. Keep development keys out of production.
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable --now boredom.service
+sudo systemctl enable --now boredom.service boredom-archive.timer
+sudo systemctl start --no-block boredom-archive.service
 sudo journalctl -u boredom.service -n 30
 sudo ssh-keygen -lf /var/lib/boredom/host_ed25519
 ```
@@ -185,8 +272,9 @@ sudoedit /etc/boredom/discord.env
 Put `DISCORD_GUILD_ID=...` and `DISCORD_BOT_TOKEN=...` on separate lines.
 Run `sudo systemctl daemon-reload` and `sudo systemctl enable --now boredom-discord.service`.
 Check `sudo journalctl -u boredom-discord.service -n 30` and test
-`/boredom play` in Discord. The bot reads the same Worker settings and
-imports the games from the deployed archive. It needs no inbound port.
+`/boredom` in Discord. The bot reads the same Worker settings and
+imports the games from the deployed archive. Chat controls use outbound
+connections only. See [Embedded Activity](#embedded-activity) for the web UI.
 
 ### Optional later switch to port 22
 

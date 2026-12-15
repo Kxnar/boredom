@@ -4,7 +4,7 @@ from functools import lru_cache
 from math import isqrt
 
 from . import foot
-from .puzzles import feedback, neighbors, rectangle, sudoku_peers
+from .puzzles import feedback, neighbors, patch_label, rectangle, sudoku_peers
 
 PALETTES = {
     # canvas, tile, key, muted, bright, accent, success, error, focus, dim
@@ -47,6 +47,8 @@ def region_palette(regions, n):
     order = sorted(range(n), key=lambda a: -len(adj[a]))
     colors = {}
     available = list(VIVID)
+    if n > len(available):
+        available += REGIONS[: n - len(available)]
 
     def distance(a, b):
         def rgb(c):
@@ -367,6 +369,10 @@ class Canvas:
             else (1, 0)
         )
         dx, dy = 2 * half_w + 4, 2 * half_h + 2
+        # Large archive crown boards have no edge clues, so the row
+        # gutters can collapse on a standard 80 × 24 terminal.
+        if kind == "crowns" and self.h < n * 2 + 3:
+            dy = 1
         if dx * n + extra > self.w + 1:
             dx = 4
         x0 = self.cx - (n - 1) * dx // 2
@@ -474,7 +480,7 @@ class Canvas:
                     ):
                         bg, fg = "a", "ink"
             elif kind == "patches":
-                label = "{}{}".format(*g.labels[i]) if i in g.labels else " "
+                label = patch_label(g.labels[i]) if i in g.labels else " "
                 for j, box in enumerate(g.pieces):
                     if i in box:
                         bg, fg = (
@@ -580,7 +586,7 @@ class Canvas:
             if focused and not scaled:
                 if self.cell and half_h:
                     self.label_image(x, y, half_w, half_h, " ", fg, bg, focused=True)
-                elif dx > 4:
+                elif dx > 4 or kind == "crowns":
                     self.put(x - half_w - 1, y, "[", "a", action=i)
                     self.put(x + half_w + 1, y, "]", "a", action=i)
             # A drag can cross the gutter without selecting the next tile early.
@@ -644,7 +650,7 @@ class Canvas:
         elif kind == "trails":
             found = g.found_words()
             hidden = [
-                (word[0] if opts["starts"] else "·") + "·" * (n - 1)
+                (word[0] if opts["starts"] else "·") + "·" * (len(word) - 1)
                 for word in g.words
                 if word not in found
             ]
@@ -660,7 +666,7 @@ class Canvas:
                 if g.hard
                 else "number = area   ·   match the shape"
                 if scaled
-                else "> wide   ^ tall   = square",
+                else "▭ wide   ▯ tall   □ square",
                 "m",
             )
         elif kind == "fusion":

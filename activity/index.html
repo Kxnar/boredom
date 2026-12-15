@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-app="__APP_ID__">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#101214" />
+    <title>boredom · Daily puzzles</title>
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="modulepreload" href="./sdk.js" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <main>
+      <section id="home">
+        <header>
+          <strong id="logo" aria-label="boredom"></strong><span id="date"></span
+          ><button class="style">TUI</button>
+        </header>
+        <div id="intro">
+          <h1>Daily puzzles</h1>
+          <span id="count"></span>
+        </div>
+        <nav id="games" aria-label="Daily puzzles"></nav>
+        <footer>
+          <button id="ranks">Leaderboard <span>↗</span></button><button id="archive">Archive</button
+          ><span id="player" role="status">Connecting…</span>
+        </footer>
+      </section>
+      <section id="history" hidden>
+        <header>
+          <button class="back" aria-label="Back to menu">‹</button>
+          <h1>Puzzle archive</h1>
+          <button class="style">TUI</button>
+        </header>
+        <p class="caption">Unranked remixes · Daily answers with new clues · Pacific dates</p>
+        <div id="months">
+          <button id="prev" aria-label="Previous month">‹</button>
+          <select id="month" aria-label="Month and year"></select>
+          <button id="next" aria-label="Next month">›</button>
+        </div>
+        <div id="calendar" aria-label="Pick a day"></div>
+        <h2 id="chosen"></h2>
+        <nav id="puzzles" aria-label="Archived puzzles"></nav>
+      </section>
+      <section id="play" hidden>
+        <header>
+          <button class="back" aria-label="Back to menu">‹</button>
+          <h1 id="title"></h1>
+          <time></time><button class="style">TUI</button
+          ><button id="info" aria-label="Rules" aria-expanded="false">?</button>
+        </header>
+        <div id="remix" class="caption" hidden></div>
+        <p id="rules" hidden></p>
+        <div id="surface"><div id="board"></div></div>
+        <div id="message" role="status"></div>
+        <div id="controls"></div>
+      </section>
+      <section id="scores" hidden>
+        <header>
+          <button class="back" aria-label="Back to menu">‹</button>
+          <h1>Leaderboard</h1>
+          <button class="style">TUI</button>
+        </header>
+        <select id="category" aria-label="Leaderboard game"></select>
+        <div id="results"></div>
+      </section>
+      <aside id="error" role="alert" hidden><span></span><button>Retry</button></aside>
+    </main>
+  </body>
+</html>

@@ -75,9 +75,9 @@ def draw_label(ctx, label, w, h):
     elif label == "·":
         ctx.arc(x, y, side * 0.026, 0, tau)
         ctx.fill()
-    elif label[-1] in ">^=" and len(label) > 1:
+    elif label[-1] in "▭▯□" and len(label) > 1:
         # Show the requested aspect ratio directly around the area.
-        a, b = {">": (0.76, 0.46), "^": (0.46, 0.76), "=": (0.56, 0.56)}[label[-1]]
+        a, b = {"▭": (0.76, 0.46), "▯": (0.46, 0.76), "□": (0.56, 0.56)}[label[-1]]
         ctx.set_line_width(max(1.6, side * 0.022))
         ctx.rectangle(x - side * a / 2, y - side * b / 2, side * a, side * b)
         ctx.stroke()

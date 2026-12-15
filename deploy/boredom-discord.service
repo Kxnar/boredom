@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 DynamicUser=true
+SupplementaryGroups=boredom
+Environment=BOREDOM_HISTORY=/var/lib/boredom-archive/answers.db
 WorkingDirectory=/opt/boredom
 Environment=PYTHONPATH=/opt/boredom/boredom.pyz
 Environment=HOME=/tmp

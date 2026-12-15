@@ -407,6 +407,14 @@ def rectangle(a, b, n):
     )
 
 
+PATCH_OUTLINES = {">": "▭", "^": "▯", "=": "□", "": ""}
+
+
+def patch_label(clue):
+    area, hint = clue
+    return str(area) + PATCH_OUTLINES[hint]
+
+
 def shape(cells, n):
     w = max(cells) % n - min(cells) % n + 1
     h = len(cells) // w
