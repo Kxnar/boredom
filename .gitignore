@@ -5,3 +5,12 @@ __pycache__/
 /boredom.pyz
 /boredom/data/answers.txt
 /boredom/data/extra_answers.txt
+/boredom/data/wordle-*.txt
+/server/boredom-ssh
+/server/host_ed25519*
+/host_ed25519*
+/.env
+/server/.env
+/deploy/ssh.env
+/deploy/discord.env
+/deploy/boredom-ssh

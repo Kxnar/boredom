@@ -111,7 +111,17 @@ class TestBoredom(unittest.TestCase):
 
     def test_words(self):
         self.assertEqual(len(p.ANSWERS), 2300)
-        self.assertTrue(set(p.ANSWERS) <= p.DICTIONARY)
+        sizes = [(4, 2347, 4030), (5, 2315, 12972), (6, 4561, 15787)]
+        for length, count, legal in sizes:
+            answers = p.wordle_answers(length)
+            guesses = p.dictionary(length)
+            self.assertEqual(len(answers), count)
+            self.assertEqual(len(set(answers)), count)
+            self.assertEqual(len(guesses), legal)
+            self.assertTrue(set(answers) <= guesses)
+            self.assertTrue(all(len(word) == length for word in guesses))
+        self.assertIn("DETOX", p.wordle_answers(5))
+        self.assertIn("SALET", p.dictionary(5))
         self.assertEqual(p.feedback("APPLE", "ALLEY"), [2, 1, 0, 1, 0])
         self.assertEqual(p.feedback("CIVIC", "CIGAR"), [2, 2, 0, 0, 0])
         self.assertEqual(p.feedback("SHEEP", "PEEPS"), [1, 1, 2, 0, 1])
@@ -142,7 +152,10 @@ class TestBoredom(unittest.TestCase):
             a.mouse(k, 0, False)
         self.assertEqual(a.game.guesses, ["SLANT"])
         a.key("esc")
-        a.key("9")
+        for key in "089":
+            a.key(key)
+            self.assertIsNone(a.game)
+        a.key("7")
         self.assertEqual(a.game.guesses, ["SLANT"])
 
     def test_seed_and_settings(self):
@@ -174,7 +187,7 @@ class TestBoredom(unittest.TestCase):
 
 class TestPlay(unittest.TestCase):
     def test_reference_feedback(self):
-        g = Game("five", "tea-67")
+        g = Game("five", "tea-1204")
         submit(g, "slant")
         submit(g, "price")
         self.assertEqual(p.feedback(g.answer, g.guesses[0]), [0, 0, 0, 0, 1])
@@ -317,7 +330,6 @@ class FootTests(unittest.TestCase):
             "circuit",
             "sudoku",
             "patches",
-            "trails",
             "fusion",
         ):
             a = App("50a78e4c", kind)
@@ -467,9 +479,10 @@ class PreferencesTests(unittest.TestCase):
         self.assertEqual(a.game.guesses, ["SLANT"])
         self.assertTrue(category_match("coffees", ["COFFEE", "COFFEE DRINKS"]))
         self.assertFalse(category_match("tea", ["COFFEE"]))
-        self.assertNotIn("link", prefs.PUBLIC)
+        self.assertTrue({"link", "trails", "ladder"}.isdisjoint(prefs.PUBLIC))
 
     def test_tokens(self):
+        self.assertEqual(App("old.400003001").code, "old.4000031")
         for kind in prefs.PUBLIC:
             for profile in prefs.profiles(kind):
                 conf = prefs.preferences()
@@ -628,16 +641,7 @@ class HeldKeysTests(unittest.TestCase):
             a.keyboard(key, 1)
         self.assertEqual(g.board[:4], [4, 4, 5, 4])
 
-    def test_trail_and_legacy(self):
-        a = App("test", "trails")
-        g = a.game
-        path = g.solution[0]
-        g.pos = path[0]
-        a.keyboard(" ", 1)
-        for i in path[1:]:
-            a.keyboard({1: "right", -1: "left", g.n: "down", -g.n: "up"}[i - g.pos], 1)
-        self.assertEqual(g.found, [path])
-        self.assertIsNone(g.stroke)
+    def test_legacy(self):
         a = App("test", "crowns")
         a.key("1")
         a.key("right")

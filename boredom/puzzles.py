@@ -10,7 +10,7 @@ from random import Random
 
 DATA = files("boredom").joinpath("data")
 ANSWERS = tuple((DATA / "answers.txt").read_text().upper().split())
-DICTIONARY = frozenset((DATA / "dictionary.txt").read_text().upper().split())
+
 
 
 @lru_cache
@@ -25,12 +25,13 @@ def answers(length):
 
 
 @lru_cache
+def wordle_answers(length):
+    return tuple((DATA / f"wordle-{length}-mystery.txt").read_text().upper().split())
+
+
+@lru_cache
 def dictionary(length):
-    return (
-        DICTIONARY
-        if length == 5
-        else frozenset((DATA / "extra_words.txt").read_text().upper().split())
-    )
+    return frozenset((DATA / f"wordle-{length}-guess.txt").read_text().upper().split())
 
 
 def seeded(seed, name):

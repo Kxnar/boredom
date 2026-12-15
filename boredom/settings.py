@@ -28,7 +28,7 @@ SEED_SIZES = {
 }
 SIZES = {k: tuple(sorted(v)) for k, v in SEED_SIZES.items()}
 SEED_ATTEMPTS = (6, 4, 5, 7, 8)
-PUBLIC = tuple(k for k in SIZES if k != "link")
+PUBLIC = tuple(k for k in SIZES if k not in ("trails", "ladder", "link"))
 PUZZLE = ("size", "difficulty", "attempts")
 LEVELS = ("Easy", "Hard")
 ON = (True, False)
@@ -198,6 +198,9 @@ def token(seed, settings):
 
 def load_token(code, settings):
     base, sep, suffix = code.lower().partition(".")
+    # Older seeds put Word Trails and Ladder between Fusion and Five.
+    if len(suffix) == 9:
+        suffix = suffix[:6] + suffix[8:]
     if not BASE.fullmatch(base) or (sep and len(suffix) != len(PUBLIC)):
         raise ValueError("Invalid seed or board settings")
     result = {}

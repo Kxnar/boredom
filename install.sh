@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+case "$#:${1-}" in
+    0:) target="$HOME/.local/bin/boredom" ;;
+    1:--build) target="$PWD/boredom.pyz" ;;
+    *) echo "Usage: $0 [--build]" >&2; exit 2 ;;
+esac
 python3 fetch_words.py
-dest="${HOME}/.local/bin"
+dest=$(dirname "$target")
 mkdir -p "$dest"
 temp=$(mktemp "$dest/.boredom.XXXXXX")
 trap 'rm -f "$temp"' EXIT
@@ -18,5 +23,5 @@ with open(sys.argv[1],"wb") as stream:
                 z.write(p)
 PY
 chmod 755 "$temp"
-mv -f "$temp" "$dest/boredom"
-echo "Installed $dest/boredom"
+mv -f "$temp" "$target"
+echo "Built $target"

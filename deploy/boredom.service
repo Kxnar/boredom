@@ -1,0 +1,28 @@
+[Unit]
+Description=boredom SSH arcade
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=boredom
+Group=boredom
+WorkingDirectory=/opt/boredom
+StateDirectory=boredom
+StateDirectoryMode=0700
+UMask=0077
+Environment=BOREDOM_LISTEN=:22
+EnvironmentFile=-/etc/boredom/ssh.env
+ExecStart=/opt/boredom/boredom-ssh -listen ${BOREDOM_LISTEN} -host-key /var/lib/boredom/host_ed25519 -archive /opt/boredom/boredom.pyz -python /usr/bin/python3
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=1G
+TasksMax=128
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

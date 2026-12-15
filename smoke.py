@@ -21,7 +21,7 @@ def check():
     with tempfile.TemporaryDirectory() as td:
         env = dict(os.environ, XDG_CONFIG_HOME=td, TERM="xterm-256color")
         proc = subprocess.Popen(
-            ["boredom", "wordle", "--seed", "tea-67"],
+            ["boredom", "wordle", "--seed", "tea-1204"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -50,8 +50,8 @@ def check():
             send(f"\033[<0;{x + 1};{y + 1}M\033[<0;{x + 1};{y + 1}m")
 
         try:
-            wait_for("tea-67")
-            s = App("tea-67", "five", shared=True)
+            wait_for("tea-1204")
+            s = App("tea-1204", "five", shared=True)
             s.game.options["keyboard"] = True
             s = s.draw(151, 42)
             for k in [*"slant", "enter"]:
@@ -62,7 +62,7 @@ def check():
             second = wait_for("guess 2/6")
             assert b"48;2;131;214;145m C " in second
             send("#")
-            wait_for("boredom five --seed tea-67")
+            wait_for("boredom five --seed tea-1204")
             send("office-7\r")
             wait_for("office-7")
             send("\x14")
@@ -79,7 +79,7 @@ def check():
                 name = GAMES[kind][0]
                 send(str((i + 1) % 10))
                 wait_for(name if kind != "five" else "guess 0/6")
-                typing = kind in ("five", "ladder", "link")
+                typing = kind == "five"
                 send("I" if typing else "i")
                 # Every starting position offers a question above the footer.
                 wait_for("?")
@@ -104,9 +104,9 @@ def check():
             send("\x1b[B\x1b[D")
             wait_for("4 × 4")
             send("`")
-            wait_for("office-7.000040000")
+            wait_for("office-7.0000400")
             send("#")
-            wait_for("boredom sudoku --seed office-7.000040000")
+            wait_for("boredom sudoku --seed office-7.0000400")
             send("\x1b")
             wait_for("Mini Sudoku")
             send("q")

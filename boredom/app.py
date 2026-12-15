@@ -29,10 +29,16 @@ def fresh():
 
 
 class App:
+    hosted = False
+
     def __init__(
         self, seed, kind=None, *, shared=False, level=None, size=None, attempts=None
     ):
-        self.config = prefs.preferences()
+        self.config = (
+            {kind: prefs.defaults(kind) for kind in KINDS}
+            if self.hosted
+            else prefs.preferences()
+        )
         self.seed = seed.lower()
         if shared or "." in seed:
             self.seed, self.config = prefs.load_token(seed, self.config)
@@ -55,6 +61,12 @@ class App:
         self.theme = "Midnight"
         self.symbol = "Sky"
         self.style = "Pixel art"
+        if not self.hosted:
+            self.load_theme()
+        if kind:
+            self.open(kind)
+
+    def load_theme(self):
         try:
             theme, symbol, *style = json.loads(CONFIG.read_text())
             if theme in PALETTES and symbol in SYMBOLS:
@@ -63,8 +75,6 @@ class App:
                 self.style = style[0]
         except (OSError, ValueError, TypeError):
             pass
-        if kind:
-            self.open(kind)
 
     def open(self, kind):
         self.modal = None
@@ -148,7 +158,7 @@ class App:
         for i, row in enumerate(LOGO):
             s.center(y + i, row, "a", bold=True)
         y += 5
-        icons = [s.glyphs[0], s.glyphs[2], "└", "▥", "6", "×", "W", "↕", "?"]
+        icons = [s.glyphs[0], s.glyphs[2], "└", "▥", "6", "×", "?"]
         for i, kind in enumerate(KINDS):
             name, tag, _ = GAMES[kind]
             active = i == self.index
@@ -215,6 +225,9 @@ class App:
             label += " · Hard"
         label += time
         if g.done:
+            if self.hosted:
+                self.finished_panel(s)
+                return
             s.center(
                 s.h - 4,
                 g.done + time,
@@ -256,12 +269,14 @@ class App:
             items.insert(
                 0, ("Enter", "guess", "enter") if g.typing else ("u", "undo", "u")
             )
-            items.insert(1, ("#", "seed", "#"))
+            if not self.hosted:
+                items.insert(1, ("#", "seed", "#"))
         if s.w >= 82 and not g.typing:
             items.insert(0, ("Space", "pick", " "))
         if g.kind in ("binary", "sudoku", "crowns"):
             items.insert(0, ("c", "check", "c"))
-        items.insert(0, ("I" if g.typing else "i", "hint", "hint"))
+        if not self.hosted or not self.ranked:
+            items.insert(0, ("I" if g.typing else "i", "hint", "hint"))
         # Keep labels on narrow windows by dropping secondary actions first.
         for key in ("Space", "#", "c", "u", "Enter"):
             if sum(len(k) + len(t) + 4 for k, t, _ in items) - 3 > s.w:
@@ -431,7 +446,7 @@ class App:
                 GAMES[g.kind][2].split("|")
                 if g
                 else [
-                    "Choose 1–9, use ↑ ↓ and Enter, or click.",
+                    f"Choose 1–{len(KINDS)}, use ↑ ↓ and Enter, or click.",
                     "Share a seed with #. It includes board settings.",
                     "Esc or q goes home. ` opens settings.",
                     "Progress lasts until you quit or change seed.",
@@ -635,7 +650,7 @@ class App:
                     self.show("new")
                 else:
                     self.change(fresh() if k == "n" else date.today().isoformat())
-            elif len(k) == 1 and k in "0123456789":
+            elif len(k) == 1 and k in "123456789"[:len(KINDS)]:
                 self.open(KINDS[int(k) - 1])
         elif k in ("i", "hint") and not g.done:
             self.hint()
@@ -647,10 +662,11 @@ class App:
             else:
                 style = STYLES[1 - STYLES.index(g.options["style"])]
                 g.note = g.options["style"] = self.config[g.kind]["style"] = style
-                try:
-                    prefs.save(g.kind, self.config[g.kind])
-                except OSError:
-                    g.note = "Style applied for this session only"
+                if not self.hosted:
+                    try:
+                        prefs.save(g.kind, self.config[g.kind])
+                    except OSError:
+                        g.note = "Style applied for this session only"
         elif k == "reset" or g.done and k == "r":
             self.show("reset")
         elif g.done:
@@ -714,15 +730,19 @@ class App:
             else:
                 self.key(action)
 
+    def settings_fields(self):
+        return prefs.fields(self.game.kind)
+
     def settings_panel(self, s):
         kind = self.game.kind
-        rows = prefs.fields(kind)
+        rows = self.settings_fields()
         count = min(len(rows), s.h - 10)
         first = max(0, min(len(rows) - count, self.cursor - count // 2))
         x = s.cx - 24
         y = (s.h - count - 9) // 2
         s.center(y, GAMES[kind][0] + "   /   Settings", "a", bold=True)
-        s.center(y + 1, prefs.RULE_HELP[kind], "m")
+        help_text = "Daily puzzle settings are fixed." if self.hosted else prefs.RULE_HELP[kind]
+        s.center(y + 1, help_text, "m")
         if first:
             s.center(y + 2, "↑ more", "d", action="up")
         for i in range(first, first + count):
@@ -763,7 +783,7 @@ class App:
             [
                 ("t", "theme", "t"),
                 ("?", "rules", "?"),
-                ("r", "restart", "r"),
+                *([] if self.hosted else [("r", "restart", "r")]),
                 ("x", "defaults", "x"),
             ],
         )
@@ -774,7 +794,7 @@ class App:
         s.center(last + 4, "↑↓ select   ·   ←→ change   ·   click to cycle", "d")
 
     def settings_key(self, k):
-        fields = prefs.fields(self.game.kind)
+        fields = self.settings_fields()
         if k in ("esc", "q", "a", "`"):
             self.to_home = k in ("q", "esc")
             self.apply_settings(False)
@@ -823,9 +843,10 @@ class App:
                 g.checked.clear()
                 g.note = ""
                 g.validate()
-            try:
-                prefs.save(g.kind, self.draft)
-            except OSError:
-                self.game.note = "Settings applied for this session only"
+            if not self.hosted:
+                try:
+                    prefs.save(g.kind, self.draft)
+                except OSError:
+                    self.game.note = "Settings applied for this session only"
         if self.to_home:
             self.game = None

@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import re
 import select
@@ -135,16 +136,53 @@ def decode(buf, expired=False):
         yield "esc"
 
 
-def run(app):
+class Control:
+    """Nonblocking newline JSON on the inherited, private socket."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        os.set_blocking(fd, False)
+        self.incoming = bytearray()
+        self.outgoing = bytearray()
+
+    def send(self, message):
+        self.outgoing.extend(json.dumps(message).encode() + b"\n")
+        self.flush()
+
+    def flush(self):
+        try:
+            while self.outgoing:
+                count = os.write(self.fd, self.outgoing)
+                if not count:
+                    raise BrokenPipeError
+                del self.outgoing[:count]
+        except BlockingIOError:
+            pass
+
+    def read(self):
+        try:
+            data = os.read(self.fd, 65536)
+        except BlockingIOError:
+            return
+        if not data:
+            raise EOFError
+        self.incoming.extend(data)
+        while (end := self.incoming.find(b"\n")) >= 0:
+            yield json.loads(self.incoming[:end])
+            del self.incoming[:end + 1]
+
+
+def run(app, control=None):
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     screen = None
     # Local LEDs also update while idle and in terminals sending plain bytes.
-    leds = [] if os.getenv("SSH_CONNECTION") else list(
+    leds = [] if control or os.getenv("SSH_CONNECTION") else list(
         Path("/sys/class/leds").glob("*::capslock/brightness")
     )
     reported_caps = False
     buf = bytearray()
+    inputs = [fd, control.fd] if control else [fd]
 
     def stop(*args):
         raise KeyboardInterrupt
@@ -170,19 +208,31 @@ def run(app):
                 sys.stdout.flush()
                 screen = new
                 redraw = False
+                if control and w >= 52 and h >= 22:
+                    app.after_draw()
             t = monotonic()
-            ready = select.select([fd], [], [], 0.045 if buf else 0.25)[0]
-            if app.game and not app.game.done and not app.modal:
+            outputs = [control.fd] if control and control.outgoing else []
+            ready, writable, _ = select.select(inputs, outputs, [], 0.045 if buf else 0.25)
+            if writable:
+                control.flush()
+            if control and app.ranked:
+                redraw |= app.tick()
+            elif app.game and not app.game.done and not app.modal:
                 g = app.game
                 before = int(g.elapsed)
                 g.elapsed += monotonic() - t
                 redraw |= g.options["timer"] and before != int(g.elapsed)
-            if ready:
+            if fd in ready:
                 data = os.read(fd, 4096)
                 if not data:
                     break
                 buf.extend(data)
             for ev in decode(buf, not ready):
+                if control and (w < 52 or h < 22):
+                    # Never reserve a game while only the resize prompt is visible.
+                    if ev == "quit" or isinstance(ev, KeyEvent) and ev.key == "quit":
+                        app.running = False
+                    continue
                 if isinstance(ev, KeyEvent):
                     if ev.key != "blur":
                         reported_caps = ev.caps_lock
@@ -198,6 +248,16 @@ def run(app):
                 else:
                     app.key(ev)
                 redraw = True
+            # Process concurrent terminal input under the old authorization
+            # state. Discard fragmented and queued keystrokes on reveal.
+            if control and control.fd in ready:
+                for msg in control.read():
+                    locked = app.locked
+                    app.receive(msg)
+                    if locked and not app.locked:
+                        buf.clear()
+                        termios.tcflush(fd, termios.TCIFLUSH)
+                    redraw = True
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stdout.write(
@@ -208,7 +268,7 @@ def run(app):
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="boredom", description="Nine offline puzzles. One shared seed."
+        prog="boredom", description=f"{len(PUBLIC)} offline puzzles. One shared seed."
     )
     parser.add_argument("game", nargs="?", help="open a game directly (see --list)")
     group = parser.add_mutually_exclusive_group()
@@ -216,6 +276,7 @@ def main():
     group.add_argument(
         "-d", "--daily", action="store_true", help="use today's local date as seed"
     )
+    group.add_argument("--hosted", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--list", action="store_true", help="list game names and aliases"
     )
@@ -229,12 +290,27 @@ def main():
             help="select " + name + " difficulty",
         )
     parser.add_argument(
-        "--size", type=int, help="board size, word length or ladder rows"
+        "--size", type=int, help="board size or word length"
     )
     parser.add_argument(
         "--attempts", type=int, choices=range(4, 9), help="number of guesses in Five"
     )
     args = parser.parse_args()
+    if args.hosted:
+        from .hosted import HostedApp
+
+        if args.game or args.list or args.level or args.size is not None or args.attempts:
+            parser.error("--hosted cannot be combined with local options")
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("open boredom in an interactive terminal")
+        try:
+            control = Control(3)
+            run(HostedApp(control.send), control)
+        except KeyboardInterrupt:
+            pass
+        except (EOFError, OSError, ValueError, KeyError, TypeError):
+            parser.exit(1, "Hosted session disconnected.\n")
+        return
     if args.list:
         for k in PUBLIC:
             name, tag, _ = GAMES[k]

@@ -1,0 +1,24 @@
+[Unit]
+Description=boredom Discord puzzles
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=true
+WorkingDirectory=/opt/boredom
+Environment=PYTHONPATH=/opt/boredom/boredom.pyz
+Environment=HOME=/tmp
+EnvironmentFile=/etc/boredom/ssh.env
+EnvironmentFile=/etc/boredom/discord.env
+ExecStart=/opt/boredom/venv/bin/python -B -m discord_bot
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

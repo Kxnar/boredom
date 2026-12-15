@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "boredom",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "SSH_HOST": "localhost"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "boredom",
+      // Replace the local placeholder with the production D1 ID before deployment.
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

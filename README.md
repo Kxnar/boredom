@@ -1,6 +1,6 @@
 # boredom
 
-Nine puzzles for your terminal.
+Seven puzzles for your terminal.
 
 <img src="previews/crowns.png" alt="Crowns" width="32%"> <img src="previews/circuit.png" alt="Circuit" width="32%"> <img src="previews/sudoku.png" alt="Mini Sudoku" width="32%">
 
@@ -12,3 +12,12 @@ cd boredom
 ./install.sh
 ~/.local/bin/boredom
 ```
+
+## Play over SSH
+
+To try the [daily leaderboard](deploy/README.md) locally, run `npm ci --prefix worker`
+and `./deploy/local.sh`. In another terminal, run `ssh -p 2222 localhost`.
+
+You'll need an SSH key. If you don't have one, run `ssh-keygen -t ed25519` first.
+
+You can also [play in Discord](deploy/README.md#discord) with `/boredom play`.

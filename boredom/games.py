@@ -99,6 +99,8 @@ class Game:
         self.seed = seed
         self.pos = 0
         self.done = ""
+        self.outcome = None
+        self.on_finish = None
         self.note = ""
         self.history = []
         self.stroke = None
@@ -147,7 +149,7 @@ class Game:
                 self.board[i] = c
             self.found = []
         elif kind == "five":
-            self.answer = rng.choice(p.answers(n))
+            self.answer = rng.choice(p.wordle_answers(n))
         elif kind == "link":
             self.names, self.examples = p.categories(rng)
         elif kind == "ladder":
@@ -164,6 +166,12 @@ class Game:
             self.solved = set()
             self.stage = "solve"
             self.pos = 1
+
+    def finish(self, outcome, message):
+        if self.outcome is None:
+            self.outcome, self.done = outcome, message
+            if self.on_finish:
+                self.on_finish(self)
 
     @property
     def typing(self):
@@ -277,7 +285,7 @@ class Game:
             return
         bad = self.errors()
         if complete and not bad:
-            self.done = "Solved"
+            self.finish("won", "Solved")
         elif manual:
             self.checked = bad
             self.note = "Conflicts highlighted" if bad else "No conflicts so far"
@@ -336,7 +344,7 @@ class Game:
         self.remember()
         self.path.append(i)
         if self.kind == "circuit" and len(self.path) == self.n**2:
-            self.done = "Connected"
+            self.finish("won", "Connected")
         elif self.kind == "trails" and len(self.path) == self.n:
             word = "".join(self.board[j] for j in self.path)
             if word in self.words and word not in self.found_words():
@@ -374,7 +382,7 @@ class Game:
             self.remember()
             self.pieces.append(cells)
             if sum(map(len, self.pieces)) == self.n**2:
-                self.done = "Covered"
+                self.finish("won", "Covered")
 
     def merge(self, i):
         j = self.pick
@@ -397,7 +405,7 @@ class Game:
             self.board[j] = 0
             self.pick = None
             if sum(map(bool, self.board)) == 1:
-                self.done = f"Fused to {self.board[i]}"
+                self.finish("won", f"Fused to {self.board[i]}")
             elif self.options["dead"] and not any(
                 a and self.board[k] and (a == self.board[k] or -1 in (a, self.board[k]))
                 for h, a in enumerate(self.board)
@@ -509,6 +517,13 @@ class Game:
         )[i]
 
     @property
+    def five_feedback(self):
+        """Share tile colours for a completed win without sending guesses."""
+        if self.kind != "five" or self.outcome != "won":
+            return None
+        return "".join(str(mark) for word in self.guesses for mark in p.feedback(self.answer, word))
+
+    @property
     def reward(self):
         misses = sum(word != self.answer for word in self.guesses)
         return 100 - max(0, misses - 2) * 10
@@ -536,9 +551,9 @@ class Game:
                         return
             self.guesses.append(word)
             if word == self.answer:
-                self.done = f"Solved · {self.reward} points"
+                self.finish("won", f"Solved · {self.reward} points")
             elif len(self.guesses) == self.attempts:
-                self.done = f"Answer · {self.answer}"
+                self.finish("lost", f"Answer · {self.answer}")
         elif self.kind == "link":
             self.guesses.append(word or "—")
             if category_match(word, self.names):

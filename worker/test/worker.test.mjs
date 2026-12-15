@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const origin = "https://scores.example";
+const day = "2026-01-01";
+const midnight = Date.parse(day);
+const hour = 3_600_000;
+const games = ["binary", "crowns", "circuit", "patches", "sudoku", "fusion", "five"];
+const headers = { authorization: "Bearer test-only", "content-type": "application/json" };
+const session = { day, player_id: "a".repeat(64) };
+const other = { day, player_id: "b".repeat(64) };
+const start = (game = "binary") => ({
+  ...session, game, puzzle_version: 1, attempt_id: randomUUID(),
+});
+const win = { status: "won", elapsed_ms: 1000, guesses: null };
+const sql = readdirSync("migrations").filter(f => f.endsWith(".sql")).sort()
+  .flatMap(f => readFileSync("migrations/" + f, "utf8").split(";")).filter(s => s.trim());
+const bundle = await build({
+  entryPoints: ["src/index.ts"], bundle: true, format: "esm", write: false,
+  define: { "Date.now": "testClock" },
+});
+
+async function setup(t, { now = midnight + hour, secret = "test-only", host = "localhost", port = "" } = {}) {
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    compatibilityDate: "2026-12-01", modules: true, d1Databases: ["DB"],
+    script: `const testClock = () => ${now};\n` + bundle.outputFiles[0].text,
+    bindings: { API_SECRET: secret, SSH_HOST: host, SSH_PORT: port },
+  }));
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database("DB");
+  await db.batch(sql.map(s => db.prepare(s)));
+  const get = path => mf.dispatchFetch(origin + path);
+  async function post(route, body, expected = 200) {
+    const response = await mf.dispatchFetch(origin + "/v1/" + route, {
+      method: "POST", headers, body: JSON.stringify(body),
+    });
+    const json = await response.json();
+    assert.equal(response.status, expected, `${route} returned ${JSON.stringify(json)}`);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    return json;
+  }
+  return { db, get, mf, post };
+}
+
+test("private routes require HTTPS, a configured secret, POST and JSON", async t => {
+  const { mf, post } = await setup(t);
+  const path = origin + "/v1/session";
+  const request = { method: "POST", headers, body: JSON.stringify(session) };
+  for (const authorization of ["", "Bearer wrong-key", "Basic test-only"]) {
+    const res = await mf.dispatchFetch(path, { ...request, headers: { ...headers, authorization } });
+    assert.equal(res.status, 401);
+    assert.match(res.headers.get("cache-control"), /no-store/);
+  }
+  assert.equal((await mf.dispatchFetch(path.replace("https:", "http:"), request)).status, 403);
+  assert.equal((await mf.dispatchFetch(path, { headers })).status, 405);
+  assert.equal((await mf.dispatchFetch(path, { ...request, body: "{" })).status, 400);
+  assert.equal((await mf.dispatchFetch(path, { ...request, headers: { ...headers, "content-type": "text/plain" } })).status, 415);
+  await post("session", { ...session, player_id: "A".repeat(64) }, 400);
+  await post("session", { ...session, player_id: "short" }, 400);
+  await post("session", { ...session, day: "2026-01-02" }, 400);
+  await post("session", { ...session, day: "2025-12-31" }, 400);
+  const disabled = await setup(t, { secret: "" });
+  await disabled.post("session", session, 401);
+});
+
+test("yesterday is accepted through the first UTC hour, including across New Year", async t => {
+  const { post } = await setup(t, { now: midnight + hour - 1 });
+  const previous = { ...session, day: "2025-12-31" };
+  const attempt = { ...start(), ...previous };
+  await post("session", previous);
+  await post("attempts/start", attempt);
+  const result = await post("attempts/finish", { ...attempt, ...win });
+  assert.equal(result.day, previous.day);
+  assert.equal(result.stats.streak, 1);
+  const today = await post("session", session);
+  assert.deepEqual(today.attempts, {});
+  assert.equal(today.stats.streak, 1);
+  assert.equal(today.boards.overall.me, null);
+  await post("session", { ...session, day: "2025-12-30" }, 400);
+});
+
+test("sessions have safe stable aliases, including after a collision", async t => {
+  const { db, post } = await setup(t);
+  const first = await post("session", session);
+  assert.match(first.alias, /^[a-z]+-[0-9a-f]{4}$/);
+  assert.equal(first.as_of_ms, midnight + hour);
+  assert.deepEqual(first.attempts, {});
+  assert.deepEqual(first.stats, { played: 0, won: 0, streak: 0, longest_streak: 0, sweeps: 0, games: {} });
+  for (const category of ["overall", ...games]) {
+    assert.deepEqual(first.boards[category], { top: [], me: null });
+  }
+  await db.prepare("UPDATE players SET id = ?").bind(other.player_id).run();
+  const second = await post("session", session);
+  assert.match(second.alias, new RegExp("^" + first.alias + "[a-f0-9]{2}$"));
+  assert.equal((await post("session", session)).alias, second.alias);
+  assert.equal((await post("session", other)).alias, first.alias);
+});
+
+test("racing starts and finishes have one winner, identical retries are safe", async t => {
+  const { post, mf } = await setup(t);
+  await post("session", session);
+  await post("session", other);
+  async function race(path, bodies) {
+    const replies = await Promise.all(bodies.map(body => mf.dispatchFetch(origin + "/v1/attempts/" + path,
+      { method: "POST", headers, body: JSON.stringify(body) })));
+    assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+    return bodies[replies.findIndex(r => r.ok)];
+  }
+  const attempt = await race("start", [start(), start()]);
+  assert.deepEqual(await post("attempts/start", attempt), { attempt_id: attempt.attempt_id });
+  await post("attempts/start", { ...attempt, game: "crowns" }, 409);
+  await post("attempts/start", { ...attempt, ...other }, 409);
+  await post("attempts/finish", { ...attempt, ...win, ...other }, 409);
+  await post("attempts/finish", { ...attempt, ...win, game: "crowns" }, 409);
+  const result = await race("finish", [{ ...attempt, ...win }, { ...attempt, ...win, elapsed_ms: 1200 }]);
+  const saved = await post("attempts/finish", result);
+  assert.deepEqual(saved.attempts.binary, { ...win, elapsed_ms: result.elapsed_ms });
+  assert.equal(saved.stats.played, 1);
+  assert.equal(saved.stats.won, 1);
+  await post("attempts/start", attempt, 409);
+  await post("attempts/finish", { ...result, status: "abandoned", elapsed_ms: null }, 409);
+});
+
+test("only Five can be lost, on guess six, and invalid payloads do not consume a start", async t => {
+  const { post } = await setup(t);
+  const binary = start(), five = start("five");
+  await post("session", session);
+  for (const invalid of [{ game: "overall" }, { game: "constructor" }, { game: "trails" },
+    { attempt_id: "bad" }, { puzzle_version: 2 }]) {
+    await post("attempts/start", { ...binary, ...invalid }, 400);
+  }
+  await post("attempts/start", binary);
+  for (const invalid of [{ status: "lost" }, { status: "lost", guesses: 6 }, { status: "started" },
+    { status: "abandoned" }, { guesses: 2 }, { elapsed_ms: null }, { elapsed_ms: 0 },
+    { elapsed_ms: 1.1 }, { elapsed_ms: hour }, { elapsed_ms: hour + 1 }]) {
+    await post("attempts/finish", { ...binary, ...win, ...invalid }, 400);
+  }
+  await post("attempts/finish", { ...binary, status: "abandoned", elapsed_ms: null, guesses: null });
+  await post("attempts/start", five);
+  for (const guesses of [null, 0, 7, 3.5, "3"]) {
+    await post("attempts/finish", { ...five, ...win, guesses }, 400);
+  }
+  const loss = { ...five, ...win, status: "lost", guesses: 6 };
+  await post("attempts/finish", { ...loss, guesses: 5 }, 400);
+  const saved = await post("attempts/finish", loss);
+  assert.equal(saved.attempts.five.status, "lost");
+  assert.equal(saved.stats.played, 2);
+  assert.equal(saved.stats.won, 0);
+  assert.deepEqual(saved.stats.games, {});
+  assert.deepEqual(saved.boards.five, { top: [], me: null });
+});
+
+test("an hour-old start counts as abandoned without rewriting history", async t => {
+  const { post, db } = await setup(t);
+  const attempt = start("circuit");
+  await post("session", session);
+  await post("attempts/start", attempt);
+  const active = await post("session", session);
+  assert.equal(active.stats.played, 0);
+  assert.equal(active.attempts.circuit.status, "started");
+  await db.prepare("UPDATE attempts SET started_at = ?").bind(midnight).run();
+  const stale = await post("session", session);
+  assert.equal(stale.stats.played, 1);
+  assert.equal(stale.attempts.circuit.status, "abandoned");
+  await post("attempts/start", attempt, 409);
+  await post("attempts/finish", { ...attempt, ...win }, 409);
+  assert.equal(await db.prepare("SELECT status FROM attempts").first("status"), "started");
+});
+
+test("Discord compares today's wins only, including spoiler-free Five patterns", async t => {
+  const { post, get, mf } = await setup(t, { host: "play.example", port: "2222" });
+  const one = await post("session", session);
+  const two = await post("session", other);
+  assert.equal(one.ssh_command, "ssh -p 2222 play.example");
+  assert.match(await (await get("/")).text(), /ssh -p 2222 play.example/);
+  const pair = {first: one.alias, second: two.alias};
+  assert.equal((await mf.dispatchFetch(origin + "/v1/compare", {method: "POST"})).status, 401);
+  await post("compare", { ...pair, first: "@everyone" }, 400);
+  const five = start("five");
+  const result = { ...five, ...win, guesses: 2, feedback: "0012022222" };
+  await post("attempts/start", five);
+  for (const feedback of ["SLANTCRANE", "22222", "1111111111", ["22222"]]) {
+    await post("attempts/finish", { ...result, feedback }, 400);
+  }
+  await post("attempts/finish", result);
+  await post("attempts/finish", { ...result, feedback: "1111122222" }, 409);
+  const lost = { ...start("five"), ...other };
+  await post("attempts/start", lost);
+  await post("attempts/finish", { ...lost, ...win, guesses: 6, status: "lost" });
+  const board = { ...start("binary"), ...other };
+  await post("attempts/start", board);
+  assert.deepEqual(await post("compare", pair), {
+    day, wins: [{alias: one.alias, game: "five", elapsed_ms: 1000, guesses: 2, feedback: result.feedback}],
+  });
+  await post("attempts/finish", { ...board, ...win });
+  assert.equal((await post("compare", pair)).wins.length, 2);
+  assert.ok(!(await (await get("/?game=five")).text()).includes(result.feedback));
+});
+
+function victory(db, id, date, game, ms, guesses = null) {
+  const at = Date.parse(date);
+  return db.prepare(`
+    INSERT INTO attempts (id, player_id, day, game, puzzle_version, status, started_at, finished_at, elapsed_ms, guesses)
+    VALUES (?, ?, ?, ?, 1, 'won', ?, ?, ?, ?)
+  `).bind(randomUUID(), id, date, game, at, at + ms, ms, guesses);
+}
+
+test("overall ranks by solves, then total time, then ID, with personal ranks beyond ten", async t => {
+  const { post, db } = await setup(t);
+  const { alias } = await post("session", session);
+  const id = n => n.toString(16).padStart(64, "0");
+  const writes = [];
+  for (let n = 1; n <= 11; n++) {
+    writes.push(db.prepare("INSERT INTO players VALUES (?, ?, ?)").bind(id(n), "player-" + n, midnight));
+    writes.push(victory(db, id(n), day, "binary", 100 * n));
+  }
+  writes.push(victory(db, id(2), day, "five", 900, 1),
+    victory(db, id(3), day, "five", 800, 6),
+    victory(db, id(4), day, "five", 500, 3),
+    victory(db, session.player_id, day, "binary", 5000));
+  await db.batch(writes);
+  const snapshot = await post("session", session);
+  const { overall, binary, five } = snapshot.boards;
+  assert.equal(overall.top.length, 10);
+  assert.deepEqual(overall.top.slice(0, 4).map(row => row.alias), ["player-4", "player-2", "player-3", "player-1"]);
+  assert.deepEqual(overall.top[0], { rank: 1, alias: "player-4", solved: 2, elapsed_ms: 900, guesses: null });
+  assert.deepEqual(overall.me, { rank: 12, alias, solved: 1, elapsed_ms: 5000, guesses: null });
+  assert.equal(binary.top.length, 10);
+  assert.equal(binary.top[0].alias, "player-1");
+  assert.deepEqual(binary.me, overall.me);
+  assert.deepEqual(five.top.map(row => row.guesses), [3, 6, 1]);
+  assert.equal(five.me, null);
+  assert.ok(!JSON.stringify(snapshot).includes(session.player_id));
+});
+
+test("stats include sweeps, rounded win times, and active and historical streaks", async t => {
+  const { post, db } = await setup(t);
+  const id = session.player_id;
+  await post("session", session);
+  await db.batch([
+    ...games.map(game => victory(db, id, "2025-12-21", game, 2000, game === "five" ? 4 : null)),
+    ...[22, 23, 24].map(d => victory(db, id, "2025-12-" + d, "crowns", 1000)),
+  ]);
+  const old = await post("session", session);
+  assert.equal(old.stats.streak, 0);
+  assert.equal(old.stats.longest_streak, 4);
+  assert.equal(old.stats.sweeps, 1);
+  await db.batch([victory(db, id, "2025-12-30", "circuit", 500), victory(db, id, "2025-12-31", "binary", 1001)]);
+  const pending = await post("session", session);
+  assert.equal(pending.stats.streak, 2);
+  assert.deepEqual(pending.stats.games.binary, { best_ms: 1001, avg_ms: 1501 });
+  const today = start("binary");
+  await post("attempts/start", today);
+  const { stats } = await post("attempts/finish", { ...today, ...win });
+  assert.equal(stats.streak, 3);
+  assert.equal(stats.longest_streak, 4);
+  assert.equal(stats.won, 13);
+  assert.equal(stats.played, 13);
+  assert.equal(stats.sweeps, 1);
+  assert.deepEqual(stats.games.binary, { best_ms: 1000, avg_ms: 1334 });
+});
+
+test("public HTML caches by date and category while private boards refresh immediately", async t => {
+  const { get, post, mf } = await setup(t);
+  const home = await get("/");
+  assert.equal(home.status, 200);
+  assert.equal(home.headers.get("cache-control"), "public, max-age=60");
+  const empty = await home.text();
+  assert.match(empty, /No solves yet/);
+  assert.match(empty, /ssh -p 2222 localhost/);
+  assert.match(empty, /2026-01-01 UTC/);
+  assert.match(empty, /github.com\/Kxnar\/boredom/);
+  for (const game of games) assert.ok(empty.includes(`href="/?game=${game}"`));
+  const { alias } = await post("session", session);
+  const five = start("five");
+  await post("attempts/start", five);
+  const result = await post("attempts/finish", { ...five, ...win, guesses: 5, elapsed_ms: 61005 });
+  assert.equal(result.boards.overall.me.alias, alias);
+  const cache = (await mf.getCaches()).default;
+  const key = origin + "/scores/" + day + "/overall";
+  assert.equal(await (await cache.match(key)).text(), empty);
+  assert.equal(await (await get("/?utm_source=example")).text(), empty);
+  const page = await (await get("/?game=five")).text();
+  assert.ok(page.includes(alias));
+  assert.match(page, /aria-current="page">Five/);
+  assert.match(page, /5\/6<\/td><td>80<\/td><td>01:01\.005/);
+  for (const value of [session.player_id, five.attempt_id, "test-only", "stats", "attempts"]) {
+    assert.ok(!page.includes(value));
+  }
+  await cache.delete(key);
+  const overall = await (await get("/")).text();
+  assert.ok(overall.includes(alias));
+  assert.match(overall, /1\/7<\/td><td>01:01\.005/);
+  assert.equal((await get("/?game=toString")).status, 404);
+  assert.equal((await get("/scores/2026-01-01/overall")).status, 404);
+});
+
+test("public page respects configured SSH host and does not cache past midnight", async t => {
+  const { get } = await setup(t, { now: midnight + 24 * hour - 9000, host: "play.example" });
+  const response = await get("/?game=binary");
+  assert.equal(response.headers.get("cache-control"), "public, max-age=9");
+  const html = await response.text();
+  assert.match(html, /ssh play\.example/);
+  assert.match(html, /aria-current="page">Binairo\+/);
+});

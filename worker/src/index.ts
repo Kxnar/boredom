@@ -1,0 +1,171 @@
+import { hour, names, snapshot } from "./scores";
+import { leaderboard } from "./page";
+
+interface Env {
+  DB: D1Database;
+  API_SECRET?: string;
+  SSH_HOST?: string;
+  SSH_PORT?: string;
+}
+
+function sshCommand({ SSH_HOST: host = "localhost", SSH_PORT: port }: Env) {
+  port ||= host === "localhost" ? "2222" : "22";
+  if (!/^[a-z0-9][a-z0-9.-]*$/i.test(host) || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) {
+    throw new Error("Invalid SSH_HOST or SSH_PORT");
+  }
+  return port === "22" ? `ssh ${host}` : `ssh -p ${port} ${host}`;
+}
+
+const encoder = new TextEncoder();
+const prefixes = [
+  "amber", "birch", "cedar", "dawn", "ember", "fern", "gale", "hazel",
+  "iris", "jade", "kelp", "luna", "moss", "nova", "opal", "pixel",
+];
+
+function authorized(request: Request, secret?: string) {
+  if (!secret) return false;
+  const actual = encoder.encode(request.headers.get("authorization") ?? "");
+  const expected = encoder.encode(`Bearer ${secret}`);
+  return actual.length === expected.length && crypto.subtle.timingSafeEqual(actual, expected);
+}
+
+function json(body: unknown, status = 200) {
+  return Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
+}
+
+async function register(db: D1Database, player: string, now: number) {
+  // Hash again so even a long suffix never exposes part of the private ID.
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(player)));
+  const word = prefixes[hash[0] % prefixes.length];
+  const suffix = Array.from(hash.subarray(1), n => n.toString(16).padStart(2, "0")).join("");
+  for (let length = 4; length <= suffix.length; length += 2) {
+    const [, existing] = await db.batch([
+      db.prepare("INSERT INTO players (id, alias, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+        .bind(player, `${word}-${suffix.slice(0, length)}`, now),
+      db.prepare("SELECT 1 FROM players WHERE id = ?").bind(player),
+    ]);
+    if (existing.results.length) return;
+  }
+  throw new Error("Alias unavailable");
+}
+
+function validDay(day: string, now: number) {
+  const today = new Date(now).toISOString().slice(0, 10);
+  return day === today || (now % (24 * hour) < hour &&
+    day === new Date(now - 24 * hour).toISOString().slice(0, 10));
+}
+
+function validResult(game: string, status: unknown, elapsed: unknown, guesses: unknown) {
+  if (status === "abandoned") return elapsed === null && guesses === null;
+  if (status !== "won" && status !== "lost") return false;
+  if (status === "lost" && (game !== "five" || guesses !== 6)) return false;
+  if (typeof elapsed !== "number" || !Number.isInteger(elapsed) || elapsed < 1 || elapsed >= hour) {
+    return false;
+  }
+  return game === "five"
+    ? typeof guesses === "number" && Number.isInteger(guesses) && guesses >= 1 && guesses <= 6
+    : guesses === null;
+}
+
+async function api(request: Request, url: URL, env: Env) {
+  if (url.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
+    return json({ error: "HTTPS required" }, 403);
+  }
+  if (!authorized(request, env.API_SECRET)) return json({ error: "Unauthorized" }, 401);
+  const path = url.pathname;
+  if (!["/v1/session", "/v1/compare", "/v1/attempts/start", "/v1/attempts/finish"].includes(path)) {
+    return json({ error: "Unknown endpoint" }, 404);
+  }
+  if (request.method !== "POST") return json({ error: "POST required" }, 405);
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "")) {
+    return json({ error: "JSON required" }, 415);
+  }
+
+  const body = await request.json<Record<string, unknown>>().catch(() => null);
+  const { player_id: player, day, game, attempt_id: id, puzzle_version: version } = body ?? {};
+  const now = Date.now();
+  if (path === "/v1/compare") {
+    const { first, second } = body ?? {};
+    if (typeof first !== "string" || typeof second !== "string" || first === second ||
+        ![first, second].every(s => /^[a-z]+-[0-9a-f]{4,62}$/.test(s))) {
+      return json({ error: "Two distinct aliases required" }, 400);
+    }
+    const today = new Date(now).toISOString().slice(0, 10);
+    const { results } = await env.DB.prepare(`
+      SELECT alias, game, elapsed_ms, guesses, feedback
+      FROM players JOIN attempts ON player_id = players.id
+      WHERE day = ? AND alias IN (?, ?) AND status = 'won'
+    `).bind(today, first, second).all();
+    return json({ day: today, wins: results });
+  }
+  if (!body || typeof player !== "string" || !/^[a-f0-9]{64}$/.test(player) ||
+      typeof day !== "string" || !validDay(day, now)) {
+    return json({ error: "Invalid session" }, 400);
+  }
+
+  const db = env.DB;
+  if (path === "/v1/session") {
+    await register(db, player, now);
+    return json({ ...await snapshot(db, player, day, now), ssh_command: sshCommand(env) });
+  }
+  if (typeof game !== "string" || game === "overall" || !Object.hasOwn(names, game) ||
+      version !== 1 || typeof id !== "string" ||
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
+    return json({ error: "Invalid attempt" }, 400);
+  }
+
+  const key = [id, player, day, game, version];
+  const match = "id = ? AND player_id = ? AND day = ? AND game = ? AND puzzle_version = ?";
+  if (path === "/v1/attempts/start") {
+    // The unique constraints arbitrate races. Only an exact, still-active
+    // reservation can be retried, even when an ID is reused for another game.
+    const [, active] = await db.batch([
+      db.prepare(`
+        INSERT INTO attempts (id, player_id, day, game, puzzle_version, status, started_at)
+        SELECT ?, ?, ?, ?, ?, 'started', ? WHERE EXISTS (SELECT 1 FROM players WHERE id = ?)
+        ON CONFLICT DO NOTHING
+      `).bind(...key, now, player),
+      db.prepare(`SELECT id FROM attempts WHERE ${match} AND status = 'started' AND started_at > ?`)
+        .bind(...key, now - hour),
+    ]);
+    return active.results.length
+      ? json({ attempt_id: id })
+      : json({ error: "Attempt unavailable" }, 409);
+  }
+
+  const { status, elapsed_ms: elapsed, guesses } = body;
+  if (!validResult(game, status, elapsed, guesses)) return json({ error: "Invalid result" }, 400);
+  const feedback = body.feedback ?? null;
+  if (feedback !== null && (game !== "five" || status !== "won" || typeof feedback !== "string" ||
+      feedback.length !== Number(guesses) * 5 || !/^[012]*22222$/.test(feedback))) {
+    return json({ error: "Invalid Five grid" }, 400);
+  }
+
+  // The second statement also accepts an identical retry after a lost reply.
+  // IS compares nullable fields without treating NULL = NULL as unknown.
+  const [, saved] = await db.batch([
+    db.prepare(`
+      UPDATE attempts SET status = ?, elapsed_ms = ?, guesses = ?, feedback = ?, finished_at = ?
+      WHERE ${match} AND status = 'started' AND started_at > ?
+    `).bind(status, elapsed, guesses, feedback, now, ...key, now - hour),
+    db.prepare(`
+      SELECT id FROM attempts WHERE ${match} AND status = ? AND elapsed_ms IS ? AND guesses IS ? AND feedback IS ?
+    `).bind(...key, status, elapsed, guesses, feedback),
+  ]);
+  if (!saved.results.length) return json({ error: "Attempt unavailable" }, 409);
+  return json(await snapshot(db, player, day, now));
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname.startsWith("/v1/")) return await api(request, url, env);
+      if (url.pathname !== "/") return json({ error: "Not found" }, 404);
+      if (request.method !== "GET") return json({ error: "GET required" }, 405);
+      return await leaderboard(url, env.DB, sshCommand(env), ctx);
+    } catch {
+      return json({ error: "Scores unavailable" }, 503);
+    }
+  },
+} satisfies ExportedHandler<Env>;
