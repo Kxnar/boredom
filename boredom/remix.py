@@ -220,6 +220,8 @@ class Remix(Game):
             self.note = "Choose an unused letter"
             return
         if i in self.path:
+            if not self.options["trim"]:
+                return
             self.remember()
             self.path = self.path[: self.path.index(i) + 1]
             return

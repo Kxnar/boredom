@@ -1,6 +1,7 @@
 """Loopback HTTP origin for the Discord Activity, sharing the bot's live rounds."""
 
 import asyncio
+import json as jsonlib
 import re
 import secrets
 import time
@@ -10,7 +11,8 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
-from boredom import archive
+from boredom import archive, settings, wordle
+from boredom.hints import suggest
 from boredom.puzzles import feedback
 from boredom.remix import WORDS
 
@@ -33,22 +35,32 @@ def board(active):
         "revision": active.revision,
         "note": g.note,
         "outcome": g.outcome,
-        "result": g.done,
+        "result": active.result(),
         "saved": active.saved,
         "undo": bool(g.history),
-        "elapsed": active.elapsed
-        if g.done
-        else int((time.monotonic() - active.started) * 1000),
+        "elapsed": None if g.kind == "five" else active.active_ms(),
+        "running": active.last_move is not None,
     }
     if g.kind in WORDS:
         data["prompt"] = g.prompt()
+        if g.kind == "ladder":
+            data["initials"] = [w[0] for w in g.targets]
+            data["solved"] = [w in g.guesses for w in g.targets]
         return data
     if g.kind == "five":
+        if hasattr(g, "record_number") and (active.replay or g.done):
+            data["record"] = {"day": g.record_day, "number": g.record_number}
         data["guesses"] = [[word, feedback(g.answer, word)] for word in g.guesses]
         return data
     data["cells"] = g.board
     if g.kind in ("binary", "sudoku", "crowns"):
-        data.update(errors=list(g.errors()), fixed=sorted(getattr(g, "fixed", ())))
+        data.update(
+            errors=list(g.errors()),
+            checked=list(g.checked),
+            fixed=sorted(getattr(g, "fixed", ())),
+        )
+    if g.kind == "sudoku":
+        data["pencil"] = {i: sorted(v) for i, v in g.pencil.items()}
     if g.kind == "binary":
         data["links"] = [[a, b, same] for (a, b), same in g.links.items()]
     elif g.kind == "crowns":
@@ -58,6 +70,7 @@ def board(active):
         data.update(
             path=g.path,
             found=g.found,
+            starts=[w[0] for w in g.words],
             words=[w if w in found else "·" * len(w) for w in g.words],
         )
     elif g.kind == "circuit":
@@ -77,6 +90,8 @@ class Session:
     instance: str
     expires: float
     confirmed: bool = False
+    username: str | None = None
+    avatar: str | None = None
 
 
 def json(data, status=200):
@@ -84,7 +99,8 @@ def json(data, status=200):
 
 
 class Activity:
-    def __init__(self, arcade, app_id, guild, secret, token):
+    def __init__(self, arcade, app_id, guild, secret, token, recaps=None):
+        self.recaps = recaps
         self.arcade = arcade
         self.app_id = str(app_id)
         self.guild = str(guild)
@@ -141,21 +157,30 @@ class Activity:
         ticket = secrets.token_urlsafe(32)
         uid = int(me["id"])
         session = self.sessions[ticket] = Session(
-            uid, instance, time.monotonic() + 3600
+            uid,
+            instance,
+            time.monotonic() + 3600,
+            username=me["username"],
+            avatar=me.get("avatar"),
         )
         # Avoid an extra network round trip for a launch from a slash command.
         response = {"access_token": access, "ticket": ticket}
         pending = self.pending.get(uid)
         if pending and pending[1] == instance:
-            session.confirmed = True
+            self.confirm(session)
             response["game"] = self.pending.pop(uid)[3]
         return json(response)
+
+    def confirm(self, session):
+        session.confirmed = True
+        if self.recaps:
+            self.recaps.remember(session.uid, session.username, session.avatar)
 
     async def launch(self, session):
         pending = self.pending.get(session.uid)
         if pending and pending[1] == session.instance:
             # A signed-in Discord user and the bot's launch receipt agree.
-            session.confirmed = True
+            self.confirm(session)
         elif not session.confirmed:
             # Activity launcher, invited friend, refresh or missing receipt.
             info = await self.discord(
@@ -169,7 +194,7 @@ class Activity:
                 or info.get("instance_id") != session.instance
             ):
                 raise web.HTTPForbidden()
-            session.confirmed = True
+            self.confirm(session)
             if pending and (pending[1] or pending[2] != location.get("channel_id")):
                 pending = None
         else:
@@ -200,7 +225,7 @@ class Activity:
                 return await self.launch(session)
             if not session.confirmed:
                 raise web.HTTPForbidden()
-            return await self.play(session.uid, action, data)
+            return await self.play(session.uid, action, data, session.username)
         except Unavailable as exc:
             return json({"error": str(exc)}, 409)
         except (aiohttp.ClientError, TimeoutError):
@@ -208,25 +233,54 @@ class Activity:
         except (ValueError, TypeError, KeyError):
             raise web.HTTPBadRequest() from None
 
-    async def play(self, uid, action, data):
-        if action == "scores":
+    async def play(self, uid, action, data, username=None):
+        if action in ("scores", "results"):
             worker = self.arcade.worker
             snap = await worker.post(
-                "session", worker.player(uid, utcnow().date().isoformat())
+                "session", worker.player(uid, utcnow().date().isoformat(), username)
             )
+            if action == "results":
+                kind = data.get("game")
+                if not isinstance(kind, str) or kind not in TITLES:
+                    raise web.HTTPBadRequest()
+                if snap["attempts"].get(kind, {}).get("status") not in ("won", "lost"):
+                    raise web.HTTPForbidden()
+                scores = snap["boards"][kind]
+                rows = scores["top"][:10]
+                if scores["me"] and scores["me"] not in rows:
+                    rows.append(scores["me"])
+                names = {row["alias"] for row in rows}
+                return json(
+                    {
+                        "rows": rows,
+                        "alias": snap["alias"],
+                        "photos": self.recaps.portraits(names) if self.recaps else {},
+                    }
+                )
+            attempts = {}
+            for key, result in snap["attempts"].items():
+                active = self.arcade.rounds.get((uid, key))
+                attempts[key] = {
+                    "status": result["status"],
+                    "elapsed_ms": result.get("elapsed_ms"),
+                    "guesses": result.get("guesses"),
+                    "resumable": bool(active and self.arcade.current(active)),
+                }
             return json(
                 {
                     "day": snap["day"],
-                    "boards": snap["boards"],
                     "alias": snap["alias"],
-                    "attempts": snap["attempts"],
+                    "attempts": attempts,
                 }
             )
         if action == "calendar":
+            dates = await asyncio.to_thread(archive.calendar_days)
+            for day in await asyncio.to_thread(wordle.dates):
+                dates.setdefault(day, []).append("five")
             return json(
                 {
-                    "dates": await asyncio.to_thread(archive.calendar_days),
-                    "games": archive.TITLES,
+                    "dates": dict(sorted(dates.items())),
+                    "games": archive.TITLES | {"five": "Five"},
                     "rules": {
                         **WORDS,
                         "trails": "Trace words by tapping or dragging between neighbouring letters. Skip gaps. Undo to trim.",
@@ -239,8 +293,8 @@ class Activity:
         if action == "replay":
             return json(board(await self.arcade.replay(uid, kind, data.get("day"))))
         if action == "open" and kind in TITLES:
-            return json(board(await self.arcade.open(uid, kind)))
-        if action != "move":
+            return json(board(await self.arcade.open(uid, kind, username)))
+        if action not in ("move", "pause", "begin", "hint"):
             raise web.HTTPBadRequest()
         if data.get("replay") is not None:
             active = self.arcade.rounds.get((uid, "archive"))
@@ -256,15 +310,34 @@ class Activity:
             raise web.HTTPBadRequest()
         if not active or not self.arcade.current(active):
             raise Unavailable("Your session ended. Reopen the puzzle.")
-        text = data.get("move")
-        if not isinstance(text, str) or not 1 <= len(text) <= 160 or not text.isascii():
-            raise web.HTTPBadRequest()
         if active.revision != data.get("revision") or active.request["day"] != data.get(
             "day"
         ):
             return json(board(active), 409)
+        if action == "hint":
+            if (
+                not active.replay
+                or active.game.done
+                or kind in ("trails", "ladder", "link")
+            ):
+                raise web.HTTPBadRequest()
+            return json(
+                {"hint": " ".join(await asyncio.to_thread(suggest, active.game))}
+            )
+        if action == "pause":
+            active.pause()
+            return json({})
+        if action == "begin":
+            active.touch()
+            return json({})
+        options = data.get("options", {})
+        if not isinstance(options, dict):
+            raise web.HTTPBadRequest()
+        text = data.get("move")
+        if not isinstance(text, str) or not 1 <= len(text) <= 160 or not text.isascii():
+            raise web.HTTPBadRequest()
         if not active.game.done:
-            active.apply(text)
+            active.apply(text, options)
         if active.game.done:
             try:
                 await active.save(self.arcade.worker)
@@ -281,6 +354,18 @@ class Activity:
                 "Build the Activity first with npm ci and npm run build in activity/"
             )
         html = (ROOT / "index.html").read_text().replace("__APP_ID__", self.app_id)
+
+        # The terminal and Activity use the same play aids and defaults.
+        fields = {
+            kind: [
+                row
+                for row in settings.fields(kind)
+                if row[0] not in settings.PUZZLE
+                and not (kind == "five" and row[0] == "timer")
+            ]
+            for kind in settings.SIZES
+        }
+        html = html.replace("__OPTIONS__", jsonlib.dumps(fields))
 
         async def index(request):
             return web.Response(

@@ -2,6 +2,7 @@
 
 import asyncio
 import calendar
+import logging
 import os
 import re
 from datetime import date
@@ -10,13 +11,23 @@ import aiohttp
 import discord
 from discord import app_commands as commands
 
-from boredom import archive
+from boredom import archive, wordle
 from boredom.games import ALIASES
 from boredom.remix import WORDS
 
 from .activity import Activity
-from .arcade import Arcade, Unavailable, Worker, comparison, rankings, utcnow
+from .arcade import (
+    Arcade,
+    Unavailable,
+    Worker,
+    comparison,
+    rankings,
+    utcnow,
+)
 from .boards import TITLES, yesterday
+from .recap import Recaps
+
+log = logging.getLogger("discord.boredom")
 
 GAMES = [commands.Choice(name=title, value=kind) for kind, title in TITLES.items()]
 # Discord command names cannot contain spaces or "+". Keep the CLI names
@@ -88,10 +99,14 @@ class Panel(discord.ui.View):
 
     async def calendar(self, interaction):
         day = self.game.request["day"]
-        await show_archive(interaction, self.arcade, day[:7], int(day[-2:]) > 16)
+        await show_archive(
+            interaction, self.arcade, self.game.game.kind, day[:7], int(day[-2:]) > 16
+        )
 
     @discord.ui.button(label="Move", style=discord.ButtonStyle.primary)
     async def move(self, interaction, button):
+        if self.arcade.current(self.game) and self.game.revision == self.revision:
+            self.game.touch()
         await interaction.response.send_modal(Move(self))
 
     @discord.ui.button(label="Undo")
@@ -127,8 +142,33 @@ class Panel(discord.ui.View):
         )
 
 
-async def show_archive(interaction, arcade, month=None, half=None):
-    days = await asyncio.to_thread(archive.calendar_days)
+async def show_archive(interaction, arcade, kind=None, month=None, half=None):
+    arcade.leave_board(interaction.user.id)
+    if kind is None:
+        picker = discord.ui.View(timeout=900)
+        for key, title in (
+            TITLES | {k: v for k, v in archive.TITLES.items() if k not in TITLES}
+        ).items():
+            button = discord.ui.Button(label=title, row=len(picker.children) // 3)
+
+            async def pick(click, selected=key):
+                await show_archive(click, arcade, selected)
+
+            button.callback = pick
+            picker.add_item(button)
+        message = "**Archive** · Choose a game to see its calendar."
+        if interaction.type == discord.InteractionType.component:
+            await interaction.response.edit_message(content=message, view=picker)
+        else:
+            await interaction.response.send_message(
+                message, view=picker, ephemeral=True
+            )
+        return
+    if kind == "five":
+        days = await asyncio.to_thread(wordle.dates)
+    else:
+        entries = await asyncio.to_thread(archive.calendar_days)
+        days = [day for day, games in entries.items() if kind in games]
     months = sorted({stamp[:7] for stamp in days})
     if not months:
         await interaction.response.send_message(
@@ -158,42 +198,22 @@ async def show_archive(interaction, arcade, month=None, half=None):
         )
 
         async def turn(click, dest=months[target]):
-            await show_archive(click, arcade, dest, not half if dest == month else None)
+            await show_archive(
+                click, arcade, kind, dest, not half if dest == month else None
+            )
 
         button.callback = turn
         view.add_item(button)
 
     async def choose(click, stamp):
-        picker = discord.ui.View(timeout=900)
-        for kind in archive.TITLES:
-            if kind not in days[stamp]:
-                continue
-            button = discord.ui.Button(
-                label=archive.TITLES[kind], row=len(picker.children) // 3
-            )
-
-            async def play(event, key=kind):
-                await event.response.defer()
-                try:
-                    active = await arcade.replay(event.user.id, key, stamp)
-                except Unavailable as exc:
-                    await event.edit_original_response(content=str(exc), view=None)
-                    return
-                await event.edit_original_response(
-                    content=active.content(), view=Panel(arcade, active)
-                )
-
-            button.callback = play
-            picker.add_item(button)
-        back = discord.ui.Button(label="Calendar", row=3)
-
-        async def calendar_back(event):
-            await show_archive(event, arcade, month, half)
-
-        back.callback = calendar_back
-        picker.add_item(back)
-        await click.response.edit_message(
-            content=f"**{stamp} PT** · Choose an unranked remix", view=picker
+        await click.response.defer()
+        try:
+            active = await arcade.replay(click.user.id, kind, stamp)
+        except Unavailable as exc:
+            await click.edit_original_response(content=str(exc), view=None)
+            return
+        await click.edit_original_response(
+            content=active.content(), view=Panel(arcade, active)
         )
 
     for i, number in enumerate(range(17, last + 1) if half else range(1, 17)):
@@ -219,7 +239,10 @@ async def show_archive(interaction, arcade, month=None, half=None):
             )
         )
     table = "\n".join(lines)
-    content = f"**{first:%B %Y} · Puzzle archive**\n```\n{table}\n```\nUnranked remixes · Daily answers with new clues · Pacific dates"
+    title = TITLES.get(kind) or archive.TITLES[kind]
+    content = (
+        f"**{title} · {first:%B %Y}**\n```\n{table}\n```\nUnranked · Choose a date"
+    )
     if interaction.type == discord.InteractionType.component:
         await interaction.response.edit_message(content=content, view=view)
     else:
@@ -243,7 +266,27 @@ class Menu(discord.ui.View):
             button = discord.ui.Button(label=title, row=index // 3)
 
             async def choose(interaction, game=kind):
-                await group.launch(interaction, game)
+                view = discord.ui.View(timeout=900)
+                daily = discord.ui.Button(
+                    label="Play today", style=discord.ButtonStyle.primary
+                )
+                past = discord.ui.Button(label="Archive")
+
+                async def play(click):
+                    try:
+                        await group.play_chat(click, game)
+                    except Unavailable as error:
+                        await group.on_error(click, error)
+
+                async def browse(click):
+                    await show_archive(click, group.arcade, game)
+
+                daily.callback = play
+                past.callback = browse
+                view.add_item(daily).add_item(past)
+                await interaction.response.send_message(
+                    content=f"**{TITLES[game]}**", view=view, ephemeral=True
+                )
 
             button.callback = choose
             self.add_item(button)
@@ -281,9 +324,16 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                 # start the user's timer before the Activity connects.
                 try:
                     result = await interaction.response.launch_activity()
-                except discord.HTTPException:
-                    if interaction.response.is_done():
-                        raise
+                except discord.HTTPException as error:
+                    # Discord can consume the interaction even on a failed launch.
+                    log.warning(
+                        "Activity launch failed (HTTP %s, Discord %s). "
+                        "Check Activities and channel permissions or use /arcade menu.",
+                        error.status,
+                        error.code,
+                    )
+                    if error.code in (10062, 40060) or interaction.response.is_done():
+                        return
                 else:
                     instance = result.activity_id or getattr(
                         result.resource, "id", None
@@ -293,15 +343,27 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                     )
                     return
             if kind is None:
-                await interaction.response.send_message(
-                    "**boredom** · Pick a daily puzzle\nOne ranked attempt per game. Your hour starts when you open it.",
-                    view=Menu(self),
-                    ephemeral=True,
-                )
+                await self.send_menu(interaction)
             else:
                 await self.play_chat(interaction, kind)
+        except discord.HTTPException as error:
+            if error.code not in (10062, 40060):
+                raise
+            log.warning(
+                "Interaction unavailable (Discord %s). Retry with /arcade menu.",
+                error.code,
+            )
         except Unavailable as error:
             await self.on_error(interaction, error)
+
+    async def send_menu(self, interaction):
+        if hasattr(interaction, "user"):
+            self.arcade.leave_board(interaction.user.id)
+        await interaction.response.send_message(
+            "**boredom** · Pick a daily puzzle\nOne ranked attempt per game. Timing starts on your first move. Five counts guesses only.",
+            view=Menu(self),
+            ephemeral=True,
+        )
 
     async def on_error(self, interaction, error):
         cause = getattr(error, "original", error)
@@ -319,11 +381,12 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
 
     async def session(self, user):
         return await self.worker.post(
-            "session", self.worker.player(user.id, utcnow().date().isoformat())
+            "session",
+            self.worker.player(user.id, utcnow().date().isoformat(), user.name),
         )
 
     @commands.command(
-        description="Start or resume a private daily puzzle. One ranked attempt, one hour."
+        description="Start or resume a private daily puzzle. One ranked attempt per UTC day."
     )
     @commands.describe(game="Which of the seven daily puzzles to play")
     @commands.choices(game=GAMES)
@@ -332,26 +395,32 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
 
     async def play_chat(self, interaction, kind):
         await interaction.response.defer(ephemeral=True)
-        active = await self.arcade.open(interaction.user.id, kind)
+        active = await self.arcade.open(
+            interaction.user.id, kind, interaction.user.name
+        )
         await interaction.edit_original_response(
             content=active.content(),
             view=None if active.game.done else Panel(self.arcade, active),
         )
 
+    @commands.command(
+        description="Open the private puzzle menu in chat without launching an Activity"
+    )
+    async def menu(self, interaction: discord.Interaction):
+        await self.send_menu(interaction)
+
     @commands.command(description="Browse unranked puzzle remixes by date")
     async def archive(self, interaction: discord.Interaction):
         await show_archive(interaction, self.arcade)
 
-    @commands.command(
-        description="Get the terminal command and your Discord player alias"
-    )
+    @commands.command(description="Get the terminal command and your Discord username")
     async def ssh(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         snap = await self.session(interaction.user)
         if snap["ssh_command"].endswith((" localhost", " 127.0.0.1")):
             await interaction.edit_original_response(
                 content=(
-                    f"Your Discord alias is `{snap['alias']}`. The SSH server is local to the host. "
+                    f"Your Discord username is `{snap['alias']}`. The SSH server is local to the host. "
                     "Use /boredom here in Discord."
                 )
             )
@@ -359,8 +428,8 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         await interaction.edit_original_response(
             content=(
                 f"Run `{snap['ssh_command']}` in your terminal with an SSH key.\n"
-                f"Your Discord alias is `{snap['alias']}`. SSH keys have their own aliases.\n"
-                f"Use /arcade compare with either pair of aliases. <{self.worker.url}/>"
+                f"Your Discord username is `{snap['alias']}`. SSH rankings are separate.\n"
+                f"Use /arcade compare with Discord usernames."
             )
         )
 
@@ -380,23 +449,23 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         description="Compare today's wins and Five colours in this channel"
     )
     @commands.describe(
-        friend="Their SSH or Discord player alias",
-        player="Your alias (defaults to your Discord player)",
+        friend="Their Discord username",
+        player="Another Discord username (defaults to you)",
     )
     async def compare(
         self, interaction: discord.Interaction, friend: str, player: str | None = None
     ):
         await interaction.response.defer()
-        mine = player or (await self.session(interaction.user))["alias"]
-        aliases = [mine.lower().strip(), friend.lower().strip()]
+        await self.session(interaction.user)
+        mine = player or interaction.user.name
+        aliases = [name.lower().strip().removeprefix("@") for name in (mine, friend)]
         if aliases[0] == aliases[1] or not all(
-            re.fullmatch("[a-z]+-[a-f0-9]{4,62}", a) for a in aliases
+            re.fullmatch("[a-z0-9_.]{1,32}", a) for a in aliases
         ):
-            raise Unavailable(
-                "Use two different dashboard aliases. /arcade ssh shows your Discord alias."
-            )
+            raise Unavailable("Use two different Discord usernames from this server.")
         data = await self.worker.post(
-            "compare", {"first": aliases[0], "second": aliases[1]}
+            "compare",
+            {"first": aliases[0], "second": aliases[1], "scope": self.worker.scope},
         )
         await interaction.edit_original_response(content=comparison(data, aliases))
 
@@ -415,12 +484,36 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         await interaction.edit_original_response(content=answer)
 
 
+class PlayToday(discord.ui.View):
+    def __init__(self, group, guild_id):
+        super().__init__(timeout=None)
+        self.group = group
+        self.guild_id = guild_id
+
+    @discord.ui.button(
+        label="Play now",
+        style=discord.ButtonStyle.primary,
+        custom_id="boredom:play-today",
+    )
+    async def play(self, interaction, button):
+        if interaction.guild_id != self.guild_id:
+            return
+        user = interaction.user
+        interaction.client.recaps.remember(
+            user.id, user.name, user.avatar.key if user.avatar else None
+        )
+        await self.group.launch(interaction, None)
+
+
 class Client(discord.Client):
     async def setup_hook(self):
         self.web = aiohttp.ClientSession()
-        group = Boredom(Worker(self.web))
+        group = Boredom(Worker(self.web, os.environ["DISCORD_GUILD_ID"]))
         guild = discord.Object(id=int(os.environ["DISCORD_GUILD_ID"]))
         tree = commands.CommandTree(self)
+        self.recaps = Recaps(group.worker, guild.id)
+        self.play_today = PlayToday(group, guild.id)
+        self.add_view(self.play_today)
         self.runner = None
         if secret := os.environ.get("DISCORD_CLIENT_SECRET"):
             group.activity = Activity(
@@ -429,14 +522,26 @@ class Client(discord.Client):
                 guild.id,
                 secret,
                 os.environ["DISCORD_BOT_TOKEN"],
+                self.recaps,
             )
             self.runner = await group.activity.listen()
         group.register(tree, guild)
         await tree.sync(guild=guild)
 
+    async def on_app_command_completion(self, interaction, command):
+        if interaction.guild_id != self.recaps.guild:
+            return
+        user = interaction.user
+        self.recaps.remember(
+            user.id, user.name, user.avatar.key if user.avatar else None
+        )
+        await self.recaps.announce(interaction.channel, self.play_today)
+
     async def close(self):
         if getattr(self, "runner", None):
             await self.runner.cleanup()
+        if hasattr(self, "recaps"):
+            await self.recaps.close()
         if hasattr(self, "web"):
             await self.web.close()
         await super().close()

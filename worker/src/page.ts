@@ -19,7 +19,7 @@ function table(category: Category, rows: Row[]) {
     const guesses = row.guesses ?? 0;
     const progress = overall ? `<td>${row.solved}/7</td>` : five
       ? `<td>${guesses}/6</td><td>${100 - 10 * Math.max(0, guesses - 3)}</td>` : "";
-    return `<tr><td>${row.rank}</td><th scope=row>${escapeHTML(row.alias)}</th>${progress}<td>${clock(row.elapsed_ms)}</td></tr>`;
+    return `<tr><td>${row.rank}</td><th scope=row>${escapeHTML(row.alias)}</th>${progress}<td>${clock(row.elapsed_ms ?? 0)}</td></tr>`;
   }).join("");
   return `<table>
     <caption>${names[category]} <span>/ Top 10</span></caption>

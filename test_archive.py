@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from boredom import archive, collect
+from boredom import archive, collect, wordle
 from boredom.games import Game
 from boredom.hosted import HostedApp
 from boredom.remix import Remix, open_game
@@ -52,6 +52,22 @@ class History(unittest.TestCase):
             ),
         ):
             self.assertEqual(collect.update(self.db, archive.today(), 2), 0)
+
+    def test_historical_five_dates(self):
+        text = "# header\nPLANT 2 06/21/21\nBERRY 1b 06/20/21@\nSMILE 1a 06/20/21\nLIVES 0 06/19/21"
+        through = date(2021, 6, 20)
+        with patch(
+            "boredom.wordle.subprocess.check_output", return_value=text.encode()
+        ) as fetch:
+            self.assertEqual(wordle.update(self.db, through), 2)
+            self.assertEqual(wordle.update(self.db, through), 0)
+            fetch.assert_called_once()
+        self.assertEqual(wordle.dates(), ["2021-06-19", "2021-06-20"])
+        self.assertEqual(wordle.game("2021-06-20", "x").answer, "BERRY")
+        with self.assertRaises(ValueError):
+            wordle.parse("PLANT 3 06/21/21", through)
+        with self.assertRaises(ValueError):
+            wordle.game("2021-06-21", "x")
 
     def test_current_day_is_private_and_collection_skips_existing(self):
         self.assertEqual(set(archive.calendar_days()), {DAY})

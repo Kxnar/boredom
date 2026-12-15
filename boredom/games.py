@@ -536,7 +536,7 @@ class Game:
     def submit(self):
         word = self.entry.strip()
         if self.kind == "five":
-            if len(word) != self.n or word not in p.dictionary(self.n):
+            if len(word) != self.n or (word != self.answer and word not in p.dictionary(self.n)):
                 self.note = (
                     f"Enter {self.n} letters" if len(word) != self.n else "Unknown word"
                 )

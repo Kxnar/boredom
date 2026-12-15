@@ -215,7 +215,7 @@ test("overall ranks by solves, then total time, then ID, with personal ranks bey
   const id = n => n.toString(16).padStart(64, "0");
   const writes = [];
   for (let n = 1; n <= 11; n++) {
-    writes.push(db.prepare("INSERT INTO players VALUES (?, ?, ?)").bind(id(n), "player-" + n, midnight));
+    writes.push(db.prepare("INSERT INTO players (id, alias, created_at) VALUES (?, ?, ?)").bind(id(n), "player-" + n, midnight));
     writes.push(victory(db, id(n), day, "binary", 100 * n));
   }
   writes.push(victory(db, id(2), day, "five", 900, 1),
@@ -306,4 +306,53 @@ test("public page respects configured SSH host and does not cache past midnight"
   const html = await response.text();
   assert.match(html, /ssh play\.example/);
   assert.match(html, /aria-current="page">Binairo\+/);
+});
+
+test("Discord scores stay in their guild, Five ties by guesses, SSH never sees names", async t => {
+  const { post, get } = await setup(t);
+  const scope = "discord:" + "1".repeat(64);
+  const discord = { ...session, scope, username: "alice" };
+  const otherGuild = { ...other, username: "bob", scope: "discord:" + "2".repeat(64) };
+  for (const [i, guesses] of [4, 2, 2].entries()) {
+    const user = { ...discord, player_id: ["a", "c", "d"][i].repeat(64), username: ["alice", "dee", "eve"][i] };
+    assert.equal((await post("session", user)).alias, user.username);
+    const attempt = { ...start("five"), ...user };
+    await post("attempts/start", attempt);
+    await post("attempts/finish", { ...attempt, ...win, guesses }, 400);
+    await post("attempts/finish", { ...attempt, ...win, guesses, elapsed_ms: null });
+  }
+  const snap = await post("session", { ...discord, username: "renamed" });
+  assert.deepEqual(snap.boards.five.top.map(r => [r.rank, r.alias, r.guesses, r.elapsed_ms]),
+    [[1, "dee", 2, null], [1, "eve", 2, null], [3, "renamed", 4, null]]);
+  assert.equal(snap.boards.overall.me.elapsed_ms, null);
+  assert.deepEqual((await post("session", otherGuild)).boards.overall.top, []);
+  await post("session", { ...discord, scope: otherGuild.scope }, 403);
+  await post("session", session, 403);
+  const pair = { first: "renamed", second: "dee" };
+  assert.equal((await post("compare", { ...pair, scope })).wins.length, 2);
+  assert.equal((await post("compare", { ...pair, scope: otherGuild.scope })).wins.length, 0);
+  assert.deepEqual((await post("session", { ...session, player_id: "f".repeat(64) })).boards.five.top, []);
+  for (const page of ["/", "/?game=five"]) assert.doesNotMatch(await (await get(page)).text(), /renamed|dee<|eve</);
+});
+
+test("recap is yesterday only, isolated by server, with shared ranks and an unbroken group streak", async t => {
+  const { db, post } = await setup(t);
+  const scope = "discord:" + "1".repeat(64);
+  const users = ["alice", "bob", "elsewhere"].map((username, i) =>
+    ({ day, username, player_id: String(i).repeat(64), scope: i === 2 ? "discord:"+"2".repeat(64) : scope }));
+  for (const user of users) await post("session", user);
+  await db.batch([
+    victory(db, users[0].player_id, "2025-12-31", "binary", 12500),
+    victory(db, users[1].player_id, "2025-12-31", "binary", 12500),
+    victory(db, users[2].player_id, "2025-12-31", "binary", 500),
+    victory(db, users[1].player_id, "2025-12-30", "crowns", 5000),
+    victory(db, users[0].player_id, "2025-12-28", "crowns", 5000),
+    victory(db, users[0].player_id, day, "patches", 700),
+  ]);
+  await post("recap", {}, 400);
+  const result = await post("recap", {scope, day});
+  assert.equal(result.streak, 2);
+  assert.equal(result.day, "2025-12-31");
+  assert.deepEqual(result.wins.map(w => [w.username, w.rank]), [["alice", 1], ["bob", 1]]);
+  assert.equal((await post("recap", {scope: users[2].scope})).streak, 1);
 });

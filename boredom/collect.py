@@ -14,6 +14,7 @@ from contextlib import closing
 from datetime import timedelta
 from itertools import pairwise
 
+from . import wordle
 from .archive import FIRST, TITLES, database, today
 
 # No verified entry for Crossclimb #13. Some indexes repeat #14 for
@@ -216,4 +217,9 @@ if __name__ == "__main__":
         closing(sqlite3.connect(path)) as db,
     ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            count = wordle.update(db, today() - timedelta(days=1))
+            print(f"{count} historical Wordle dates added", flush=True)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            print("Wordle update failed:", type(exc).__name__, flush=True)
         raise SystemExit(bool(update(db, today(), args.days)))

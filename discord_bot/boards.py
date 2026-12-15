@@ -3,6 +3,7 @@
 import re
 from datetime import timedelta
 
+from boredom import wordle
 from boredom.games import GAMES, Game
 from boredom.puzzles import feedback, patch_label, square
 from boredom.remix import WORDS
@@ -186,7 +187,14 @@ def yesterday(kind, now, daily_seed):
     if now.hour < 1:
         return "Yesterday's solutions unlock at 01:00 UTC after the last ranked sessions close."
     day = (now.date() - timedelta(days=1)).isoformat()
-    g = Game(kind, daily_seed(day))
+    seed = daily_seed(day)
+    if kind == "five":
+        try:
+            g = wordle.daily(day, seed)
+        except ValueError:
+            return "The historical answer is unavailable. Refresh the puzzle archive."
+    else:
+        g = Game(kind, seed)
 
     def coord(i):
         return square(i, g.n)

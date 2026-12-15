@@ -1,4 +1,4 @@
-import { hour, names, snapshot } from "./scores";
+import { hour, names, snapshot, recap } from "./scores";
 import { leaderboard } from "./page";
 
 interface Env {
@@ -33,18 +33,21 @@ function json(body: unknown, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
 }
 
-async function register(db: D1Database, player: string, now: number) {
+async function register(db: D1Database, player: string, now: number, scope: string, username: string | null) {
   // Hash again so even a long suffix never exposes part of the private ID.
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(player)));
   const word = prefixes[hash[0] % prefixes.length];
   const suffix = Array.from(hash.subarray(1), n => n.toString(16).padStart(2, "0")).join("");
   for (let length = 4; length <= suffix.length; length += 2) {
-    const [, existing] = await db.batch([
-      db.prepare("INSERT INTO players (id, alias, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
-        .bind(player, `${word}-${suffix.slice(0, length)}`, now),
-      db.prepare("SELECT 1 FROM players WHERE id = ?").bind(player),
+    const [, , existing] = await db.batch([
+      db.prepare("INSERT INTO players (id, alias, created_at, scope, username) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+        .bind(player, `${word}-${suffix.slice(0, length)}`, now, scope, username),
+      db.prepare(`UPDATE players SET username = ?, scope = ? WHERE id = ?
+        AND (scope = ? OR (scope = 'legacy' AND ? = 'ssh'))
+        AND (username IS NOT ? OR scope != ?)`).bind(username, scope, player, scope, scope, username, scope),
+      db.prepare("SELECT scope FROM players WHERE id = ?").bind(player),
     ]);
-    if (existing.results.length) return;
+    if (existing.results.length) return (existing.results[0] as { scope: string }).scope === scope;
   }
   throw new Error("Alias unavailable");
 }
@@ -55,11 +58,14 @@ function validDay(day: string, now: number) {
     day === new Date(now - 24 * hour).toISOString().slice(0, 10));
 }
 
-function validResult(game: string, status: unknown, elapsed: unknown, guesses: unknown) {
+function validResult(game: string, status: unknown, elapsed: unknown, guesses: unknown, discord: boolean) {
   if (status === "abandoned") return elapsed === null && guesses === null;
   if (status !== "won" && status !== "lost") return false;
   if (status === "lost" && (game !== "five" || guesses !== 6)) return false;
-  if (typeof elapsed !== "number" || !Number.isInteger(elapsed) || elapsed < 1 || elapsed >= hour) {
+  if (game === "five" && discord) {
+    return elapsed === null && typeof guesses === "number" && Number.isInteger(guesses) && guesses >= 1 && guesses <= 6;
+  }
+  if (typeof elapsed !== "number" || !Number.isInteger(elapsed) || elapsed < 1 || elapsed >= (discord ? 24 : 1) * hour) {
     return false;
   }
   return game === "five"
@@ -73,7 +79,7 @@ async function api(request: Request, url: URL, env: Env) {
   }
   if (!authorized(request, env.API_SECRET)) return json({ error: "Unauthorized" }, 401);
   const path = url.pathname;
-  if (!["/v1/session", "/v1/compare", "/v1/attempts/start", "/v1/attempts/finish"].includes(path)) {
+  if (!["/v1/session", "/v1/recap", "/v1/compare", "/v1/attempts/start", "/v1/attempts/finish"].includes(path)) {
     return json({ error: "Unknown endpoint" }, 404);
   }
   if (request.method !== "POST") return json({ error: "POST required" }, 405);
@@ -84,18 +90,29 @@ async function api(request: Request, url: URL, env: Env) {
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const { player_id: player, day, game, attempt_id: id, puzzle_version: version } = body ?? {};
   const now = Date.now();
+  const scope = body?.scope === undefined ? "ssh" : body.scope;
+  if (typeof scope !== "string" || (scope !== "ssh" && !/^discord:[0-9a-f]{64}$/.test(scope))) {
+    return json({ error: "Invalid scope" }, 400);
+  }
+  const discord = scope !== "ssh";
+  const username = discord ? body?.username : null;
+  const cutoff = discord ? now - 24 * hour : now - hour;
+  if (path === "/v1/recap") {
+    if (!discord) return json({ error: "A Discord server is required" }, 400);
+    return json(await recap(env.DB, scope, now));
+  }
   if (path === "/v1/compare") {
     const { first, second } = body ?? {};
     if (typeof first !== "string" || typeof second !== "string" || first === second ||
-        ![first, second].every(s => /^[a-z]+-[0-9a-f]{4,62}$/.test(s))) {
+        ![first, second].every(s => (discord ? /^[a-z0-9_.]{1,32}$/ : /^[a-z]+-[0-9a-f]{4,62}$/).test(s))) {
       return json({ error: "Two distinct aliases required" }, 400);
     }
     const today = new Date(now).toISOString().slice(0, 10);
     const { results } = await env.DB.prepare(`
-      SELECT alias, game, elapsed_ms, guesses, feedback
+      SELECT COALESCE(username, alias) AS alias, game, elapsed_ms, guesses, feedback
       FROM players JOIN attempts ON player_id = players.id
-      WHERE day = ? AND alias IN (?, ?) AND status = 'won'
-    `).bind(today, first, second).all();
+      WHERE day = ? AND scope = ? AND COALESCE(username, alias) IN (?, ?) AND status = 'won'
+    `).bind(today, scope, first, second).all();
     return json({ day: today, wins: results });
   }
   if (!body || typeof player !== "string" || !/^[a-f0-9]{64}$/.test(player) ||
@@ -105,8 +122,13 @@ async function api(request: Request, url: URL, env: Env) {
 
   const db = env.DB;
   if (path === "/v1/session") {
-    await register(db, player, now);
-    return json({ ...await snapshot(db, player, day, now), ssh_command: sshCommand(env) });
+    if (discord && (typeof username !== "string" || !/^[a-z0-9_.]{1,32}$/.test(username))) {
+      return json({ error: "Discord username required" }, 400);
+    }
+    if (!await register(db, player, now, scope, typeof username === "string" ? username : null)) {
+      return json({ error: "Invalid player scope" }, 403);
+    }
+    return json({ ...await snapshot(db, player, day, now, scope), ssh_command: sshCommand(env) });
   }
   if (typeof game !== "string" || game === "overall" || !Object.hasOwn(names, game) ||
       version !== 1 || typeof id !== "string" ||
@@ -114,6 +136,9 @@ async function api(request: Request, url: URL, env: Env) {
     return json({ error: "Invalid attempt" }, 400);
   }
 
+  if (!await db.prepare("SELECT 1 FROM players WHERE id = ? AND scope = ?").bind(player, scope).first()) {
+    return json({ error: "Attempt unavailable" }, 409);
+  }
   const key = [id, player, day, game, version];
   const match = "id = ? AND player_id = ? AND day = ? AND game = ? AND puzzle_version = ?";
   if (path === "/v1/attempts/start") {
@@ -126,7 +151,7 @@ async function api(request: Request, url: URL, env: Env) {
         ON CONFLICT DO NOTHING
       `).bind(...key, now, player),
       db.prepare(`SELECT id FROM attempts WHERE ${match} AND status = 'started' AND started_at > ?`)
-        .bind(...key, now - hour),
+        .bind(...key, cutoff),
     ]);
     return active.results.length
       ? json({ attempt_id: id })
@@ -134,7 +159,7 @@ async function api(request: Request, url: URL, env: Env) {
   }
 
   const { status, elapsed_ms: elapsed, guesses } = body;
-  if (!validResult(game, status, elapsed, guesses)) return json({ error: "Invalid result" }, 400);
+  if (!validResult(game, status, elapsed, guesses, discord)) return json({ error: "Invalid result" }, 400);
   const feedback = body.feedback ?? null;
   if (feedback !== null && (game !== "five" || status !== "won" || typeof feedback !== "string" ||
       feedback.length !== Number(guesses) * 5 || !/^[012]*22222$/.test(feedback))) {
@@ -147,13 +172,13 @@ async function api(request: Request, url: URL, env: Env) {
     db.prepare(`
       UPDATE attempts SET status = ?, elapsed_ms = ?, guesses = ?, feedback = ?, finished_at = ?
       WHERE ${match} AND status = 'started' AND started_at > ?
-    `).bind(status, elapsed, guesses, feedback, now, ...key, now - hour),
+    `).bind(status, elapsed, guesses, feedback, now, ...key, cutoff),
     db.prepare(`
       SELECT id FROM attempts WHERE ${match} AND status = ? AND elapsed_ms IS ? AND guesses IS ? AND feedback IS ?
     `).bind(...key, status, elapsed, guesses, feedback),
   ]);
   if (!saved.results.length) return json({ error: "Attempt unavailable" }, 409);
-  return json(await snapshot(db, player, day, now));
+  return json(await snapshot(db, player, day, now, scope));
 }
 
 export default {

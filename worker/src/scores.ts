@@ -10,7 +10,7 @@ export type Row = {
   rank: number;
   alias: string;
   solved: number;
-  elapsed_ms: number;
+  elapsed_ms: number | null;
   guesses: number | null;
 };
 type Board = { top: Row[]; me: Row | null };
@@ -28,26 +28,28 @@ type Totals = {
 
 // Each player can win each game at most once per day. Rank before limiting
 // so the requesting player can see their position even outside the top ten.
-function rankings(db: D1Database, day: string, player: string | null) {
+function rankings(db: D1Database, day: string, player: string | null, scope = "ssh") {
   return db.prepare(`
     WITH wins AS (
-      SELECT game, player_id, elapsed_ms, guesses FROM attempts
-      WHERE day = ?1 AND status = 'won'
+      SELECT game, player_id, elapsed_ms, guesses FROM attempts JOIN players ON players.id = player_id
+      WHERE day = ?1 AND status = 'won' AND scope = ?3
     ), scores(category, player_id, solved, elapsed_ms, guesses) AS (
       SELECT game, player_id, 1, elapsed_ms, guesses FROM wins
       UNION ALL
       SELECT 'overall', player_id, COUNT(*), SUM(elapsed_ms), NULL
       FROM wins GROUP BY player_id
     ), ranked AS (
-      SELECT *, ROW_NUMBER() OVER (
-        PARTITION BY category ORDER BY solved DESC, elapsed_ms, player_id
+      SELECT *, RANK() OVER (
+        PARTITION BY category ORDER BY solved DESC,
+          CASE WHEN ?3 != 'ssh' AND category = 'five' THEN guesses END,
+          elapsed_ms, CASE WHEN ?3 = 'ssh' THEN player_id END
       ) AS rank FROM scores
     )
-    SELECT category, rank, alias, solved, elapsed_ms, guesses, player_id IS ?2 AS mine
+    SELECT category, rank, COALESCE(username, alias) AS alias, solved, elapsed_ms, guesses, player_id IS ?2 AS mine
     FROM ranked JOIN players ON players.id = ranked.player_id
     WHERE rank <= 10 OR player_id = ?2
-    ORDER BY category, rank
-  `).bind(day, player);
+    ORDER BY category, rank, player_id
+  `).bind(day, player, scope);
 }
 
 function boards(rows: Ranked[]) {
@@ -87,21 +89,21 @@ const stats = `
   FROM days
 `;
 
-export async function snapshot(db: D1Database, player: string, day: string, now: number) {
-  const cutoff = now - hour;
+export async function snapshot(db: D1Database, player: string, day: string, now: number, scope = "ssh") {
+  const cutoff = scope === "ssh" ? now - hour : Date.parse(day) - 1;
   const [identity, daily, scores, totals, times] = await db.batch([
-    db.prepare("SELECT alias FROM players WHERE id = ?").bind(player),
+    db.prepare("SELECT COALESCE(username, alias) AS alias FROM players WHERE id = ?").bind(player),
     db.prepare(`
       SELECT game, elapsed_ms, guesses,
              CASE WHEN status = 'started' AND started_at <= ?3 THEN 'abandoned'
                   ELSE status END AS status
       FROM attempts WHERE player_id = ?1 AND day = ?2
     `).bind(player, day, cutoff),
-    rankings(db, day, player),
+    rankings(db, day, player, scope),
     db.prepare(stats).bind(player, day, cutoff),
     db.prepare(`
       SELECT game, MIN(elapsed_ms) AS best_ms, ROUND(AVG(elapsed_ms)) AS avg_ms
-      FROM attempts WHERE player_id = ? AND day <= ? AND status = 'won' GROUP BY game
+      FROM attempts WHERE player_id = ? AND day <= ? AND status = 'won' AND elapsed_ms IS NOT NULL GROUP BY game
     `).bind(player, day),
   ]);
   const attempts: Partial<Record<Game, Omit<Attempt, "game">>> = {};
@@ -113,4 +115,28 @@ export async function snapshot(db: D1Database, player: string, day: string, now:
     day, as_of_ms: now, attempts, boards: boards(scores.results as Ranked[]),
     stats: { ...totals.results[0] as Totals, games },
   };
+}
+
+// Bot-only. Select the last completed UTC day on the server, never from the client.
+export async function recap(db: D1Database, scope: string, now: number) {
+  const day = new Date(now - 24 * hour).toISOString().slice(0, 10);
+  const [rows, streak] = await db.batch([
+    db.prepare(`
+      SELECT player_id, username, game, elapsed_ms, guesses,
+             RANK() OVER (PARTITION BY game ORDER BY guesses, elapsed_ms) AS rank
+      FROM attempts JOIN players ON players.id = player_id
+      WHERE scope = ? AND status = 'won' AND day = ?
+      ORDER BY game, rank, username
+    `).bind(scope, day),
+    db.prepare(`
+      WITH played AS (
+        SELECT DISTINCT day FROM attempts JOIN players ON players.id = player_id
+        WHERE scope = ?1 AND status = 'won' AND day <= ?2
+      ), numbered AS (
+        SELECT day, ROW_NUMBER() OVER (ORDER BY day DESC) AS n FROM played
+      )
+      SELECT COUNT(*) AS days FROM numbered WHERE julianday(?2) - julianday(day) = n - 1
+    `).bind(scope, day),
+  ]);
+  return { day, wins: rows.results, streak: (streak.results[0] as {days:number}).days };
 }

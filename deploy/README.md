@@ -46,8 +46,13 @@ collection, run `systemctl --user disable --now boredom-archive.timer`
 and `systemctl --user stop boredom-archive.service`. For a single update
 without a timer, run `python3 -m boredom.collect`.
 
-Press **a** on the SSH dashboard, choose **Archive** in Discord or use
-`/arcade archive`. Pick a date, then a game. In SSH, use arrow keys to
+In Discord choose a game, then **Archive**, then a date. In chat,
+`/arcade archive` opens a game picker. Five uses the [Wordle answer history](https://github.com/eithan/wordlelist)
+from June 2021 onward. Each date plays its recorded answer. On days when
+the word changed, Five uses the revised answer. The Discord daily selects
+a past record at least two weeks old and reveals its date after the round.
+Run the archive collector before starting the bot. In SSH, press **a**, pick
+a date, then a game. Use arrow keys to
 move, brackets to change months, braces to jump a year and Enter to
 select. Esc goes back. Replays are unranked and restart when reopened.
 
@@ -72,7 +77,7 @@ as it includes today's answers. The offline game does not need the archive.
    The bot syncs this application's server commands at startup. Leave
    **Interactions Endpoint URL** blank. It uses Discord's Gateway.
 2. In **Installation**, select **Guild Install** and include `bot` and
-   `applications.commands` with View Channels and Send Messages. Use
+   `applications.commands` with View Channels, Send Messages and Attach Files. Use
    the install link to add the bot to your test server. No admin permission,
    message content access or privileged intents are needed.
 3. Enable Developer Mode under Discord's Advanced settings. Right-click
@@ -104,22 +109,45 @@ starts with fresh identities and scores unless you explicitly migrate both.
 | `/fusion`, `/sumbreak`, `/sum-break` | Fusion |
 | `/five`, `/wordle` | Five. Choose the boredom app if another app also offers `/wordle`. |
 | `/arcade archive` | Pick a past date and play an unranked remix in chat. |
+| `/arcade menu` | Open the private game picker in chat without launching the Activity. |
 | `/arcade play` | Use the private chat controls even when Activities are enabled. |
-| `/arcade ssh` | Show your Discord alias and the SSH command when hosted. |
+| `/arcade ssh` | Show your Discord username and the SSH command when hosted. |
 | `/arcade ranks` | Post today's top ten, optionally for a single game. |
-| `/arcade compare friend:amber-7f32` | Compare today's wins. Supply `player` to compare any two aliases, including SSH aliases. |
+| `/arcade compare friend:example` | Compare today's wins. Use Discord usernames from this server. Supply `player` to compare two friends. |
 | `/arcade answers` | Privately show yesterday's solution after 01:00 UTC, when the last SSH session has expired. |
 
 Discord reserves a [command with subcommands](https://docs.discord.com/developers/interactions/application-commands#subcommands-and-subcommand-groups).
 The old utilities moved to `/arcade` so `/boredom` works by itself.
 
-Discord IDs and SSH keys get separate pseudonymous profiles on the same
-leaderboard. Only successful Five attempts save the colour pattern, never
-the guessed words. The comparison shows wins only. A Discord attempt lasts
-one hour. Reopen the same game if its buttons expire after 15 minutes.
+Discord rankings and comparisons are private to the configured server.
+The bot uses verified Discord usernames, and the Worker stores them with
+server-specific player IDs. Only SSH aliases appear on the public board.
+Apply migration 0003 before deploying the new Worker and bot together.
+Older records have no server ID and stay off Discord leaderboards.
+
+Discord attempts reset at midnight UTC. The clock starts on the first move.
+Leaving the board, switching away, and opening settings or help pause it.
+It also pauses after 60 seconds of inactivity. Five counts guesses only.
+Only a successful Five attempt saves the colour pattern. Reopen a game if
+its chat buttons expire after 15 minutes.
 Restarting the bot loses unfinished boards, but saved scores remain.
 Run just one copy of the bot per application. Keep the seed secret, game
 archive and generator stable across the answer window.
+
+### Daily Discord results
+
+The first successful Boredom command each UTC day posts yesterday’s
+server recap in that channel. Days without wins are skipped. The bot
+mentions each solver at most once, within Discord’s message limits.
+The streak counts consecutive days with at least one server win.
+The attachment lists up to ten players per game. Without Attach Files
+the bot falls back to text. The Play now button opens today's menu.
+
+The bot keeps Discord IDs and small avatar thumbnails for recent players
+in its own local SQLite cache. Keep the directory private and persistent
+across restarts to retain the daily send record. Locally this lives under
+`~/.local/state/boredom/discord/` by default. The system service uses
+`/var/lib/boredom-discord/`. Only the configured guild receives results.
 
 ### Embedded Activity
 
@@ -151,10 +179,9 @@ The default launcher uses the chat picker. To enable the embedded board:
    preview, Wrangler and SSH are separate services. A new temporary tunnel
    URL requires a new mapping.
 4. In Discord, try `/boredom`, then `/patchwork`. Authorize the `identify`
-   scope. Check that testers can use Activities in that channel. **TUI**
-   toggles the square, monospace layout on this device. Your board, clock
-   and chat controls share a single ranked attempt. Closing the Activity
-   leaves the clock running.
+   scope. Check that testers can use Activities in that channel. The gear opens
+   themes and per-game settings, including the square Terminal theme.
+   Use **?** for controls. Chat and the Activity share one ranked attempt.
 
 For a permanent install, build the Activity on your development machine.
 Copy `activity/index.html` and the contents of `activity/dist/`
@@ -259,7 +286,7 @@ Stop the laptop bot first. From `~/arcade` on the VM, after enabling ranked
 play, install the same bot files and dependencies:
 
 ```sh
-sudo apt-get install python3-venv
+sudo apt-get install python3-venv fonts-dejavu-core
 sudo install -d -m 0755 /opt/boredom/discord_bot
 sudo install -m 0644 discord_bot/*.py /opt/boredom/discord_bot/
 sudo python3 -m venv /opt/boredom/venv

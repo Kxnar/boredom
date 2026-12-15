@@ -18,7 +18,7 @@ class Practice:
     def daily_seed(self, day):
         return self.seed
 
-    def player(self, uid, day):
+    def player(self, uid, day, username=None):
         return {"day": day}
 
     async def post(self, path, data):

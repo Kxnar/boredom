@@ -10,60 +10,84 @@
     <script type="module" src="./app.js"></script>
   </head>
   <body>
+    <script type="application/json" id="options">
+      __OPTIONS__
+    </script>
     <main>
       <section id="home">
         <header>
-          <strong id="logo" aria-label="boredom"></strong><span id="date"></span
-          ><button class="style">TUI</button>
+          <strong id="logo" aria-label="boredom"></strong>
+          <span id="date"></span><button class="settings" aria-label="Settings"></button>
         </header>
         <div id="intro">
           <h1>Daily puzzles</h1>
           <span id="count"></span>
         </div>
         <nav id="games" aria-label="Daily puzzles"></nav>
-        <footer>
-          <button id="ranks">Leaderboard <span>↗</span></button><button id="archive">Archive</button
-          ><span id="player" role="status">Connecting…</span>
-        </footer>
+        <footer><span id="player" role="status">Connecting…</span></footer>
+        <div class="section-title">Archive exclusives</div>
+        <nav id="extras" aria-label="Archive games"></nav>
+      </section>
+      <section id="detail" hidden>
+        <header>
+          <button class="back" aria-label="Back to menu">‹</button>
+          <h1 id="name"></h1>
+          <button class="settings" aria-label="Settings"></button>
+        </header>
+        <div id="overview">
+          <div id="emblem"></div>
+          <div>
+            <strong id="goal"></strong>
+            <p id="description"></p>
+          </div>
+        </div>
+        <button id="daily" class="action"></button>
+        <div class="choices">
+          <button id="archive">Archive</button>
+        </div>
+        <p class="caption" id="dailyInfo"></p>
       </section>
       <section id="history" hidden>
         <header>
-          <button class="back" aria-label="Back to menu">‹</button>
-          <h1>Puzzle archive</h1>
-          <button class="style">TUI</button>
+          <button class="back" aria-label="Back to game">‹</button>
+          <h1 id="historyTitle">Archive</h1>
+          <button class="settings" aria-label="Settings"></button>
         </header>
-        <p class="caption">Unranked remixes · Daily answers with new clues · Pacific dates</p>
+        <p class="caption" id="archiveHint"></p>
         <div id="months">
           <button id="prev" aria-label="Previous month">‹</button>
           <select id="month" aria-label="Month and year"></select>
           <button id="next" aria-label="Next month">›</button>
         </div>
         <div id="calendar" aria-label="Pick a day"></div>
-        <h2 id="chosen"></h2>
-        <nav id="puzzles" aria-label="Archived puzzles"></nav>
+        <p id="chosen" role="status"></p>
       </section>
       <section id="play" hidden>
         <header>
-          <button class="back" aria-label="Back to menu">‹</button>
+          <button class="back" aria-label="Back to game">‹</button>
           <h1 id="title"></h1>
-          <time></time><button class="style">TUI</button
-          ><button id="info" aria-label="Rules" aria-expanded="false">?</button>
+          <span id="metric"></span>
+          <button id="info" aria-label="How to play" title="How to play">?</button>
+          <button class="settings" aria-label="Settings"></button>
         </header>
-        <div id="remix" class="caption" hidden></div>
-        <p id="rules" hidden></p>
-        <div id="surface"><div id="board"></div></div>
-        <div id="message" role="status"></div>
-        <div id="controls"></div>
+        <div id="surface"><div id="board" tabindex="0" aria-label="Puzzle board"></div></div>
+        <div id="rail">
+          <div id="remix" class="caption" hidden></div>
+          <div id="message" role="status"></div>
+          <div id="controls"></div>
+          <div id="shortcuts"></div>
+          <div id="results" aria-live="polite" hidden></div>
+          <button id="past">Archive</button>
+        </div>
       </section>
-      <section id="scores" hidden>
+      <dialog id="sheet" aria-labelledby="sheetTitle">
         <header>
-          <button class="back" aria-label="Back to menu">‹</button>
-          <h1>Leaderboard</h1>
-          <button class="style">TUI</button>
+          <h1 id="sheetTitle"></h1>
+          <button id="close" aria-label="Close">×</button>
         </header>
-        <select id="category" aria-label="Leaderboard game"></select>
-        <div id="results"></div>
-      </section>
+        <div id="contents"></div>
+        <button id="done" class="action">Done</button>
+      </dialog>
       <aside id="error" role="alert" hidden><span></span><button>Retry</button></aside>
     </main>
   </body>
