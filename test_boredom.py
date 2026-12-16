@@ -328,6 +328,9 @@ class FootTests(unittest.TestCase):
 
         from boredom import foot
 
+        if os.name != "posix":
+            self.skipTest("Foot detection requires a POSIX terminal")
+
         with (
             patch.dict(os.environ, {"TERM": "foot"}, clear=True),
             patch.object(foot, "cairo", True),

@@ -1,9 +1,9 @@
 """Collect short answer facts from independent solution writeups, newest first."""
 
 import argparse
-import fcntl
 import html
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -216,7 +216,14 @@ if __name__ == "__main__":
         path.with_suffix(".lock").open("w") as lock,
         closing(sqlite3.connect(path)) as db,
     ):
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             count = wordle.update(db, today() - timedelta(days=1))
             print(f"{count} historical Wordle dates added", flush=True)

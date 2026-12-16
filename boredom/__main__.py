@@ -5,8 +5,6 @@ import re
 import select
 import signal
 import sys
-import termios
-import tty
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -173,6 +171,9 @@ class Control:
 
 
 def run(app, control=None):
+    import termios
+    import tty
+
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     screen = None

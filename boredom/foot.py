@@ -1,10 +1,8 @@
 """Optional scaled labels for Foot. ANSI remains the base layer and fallback."""
 
-import fcntl
 import os
 import re
 import struct
-import termios
 from functools import lru_cache
 from math import tau
 
@@ -15,6 +13,9 @@ except ImportError:
 
 
 def terminal_size(fd):
+    import fcntl
+    import termios
+
     rows, cols, width, height = struct.unpack(
         "HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8))
     )

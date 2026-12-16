@@ -45,6 +45,7 @@ class History(unittest.TestCase):
         )
         self.db = sqlite3.connect(archive.database())
         self.addCleanup(self.db.close)
+        self.addCleanup(archive._close_conn)
         self.data = samples()
         with (
             patch("boredom.collect.time.sleep"),

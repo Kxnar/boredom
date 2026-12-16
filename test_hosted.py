@@ -2,13 +2,11 @@
 
 import json
 import os
-import pty
 import re
 import select
 import socket
 import subprocess
 import sys
-import termios
 import time
 import unittest
 from pathlib import Path
@@ -460,6 +458,7 @@ class Daily(unittest.TestCase):
         self.assertFalse(self.messages)
 
 
+@unittest.skipUnless(os.name == "posix", "SSH transport requires POSIX descriptors and a PTY")
 class Transport(unittest.TestCase):
     def test_partial_writes_fragmented_reads_and_eof(self):
         parent, child = socket.socketpair()
@@ -495,6 +494,9 @@ class Transport(unittest.TestCase):
                 list(channel.read())
 
     def test_terminal_session(self):
+        import pty
+        import termios
+
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
