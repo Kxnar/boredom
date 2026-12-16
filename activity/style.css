@@ -1,3 +1,4 @@
+@import "./five.css";
 * {
   box-sizing: border-box;
 }
@@ -403,27 +404,6 @@ button.action {
   background: var(--gold);
   color: #211b0e;
 }
-#surface:has(.five) {
-  min-height: 0;
-  height: clamp(195px, calc(100svh - 315px), 520px);
-  padding: 8px 0;
-}
-#board.five {
-  width: min(86%, calc(76svh - 249px), 408px);
-  min-width: 151px;
-  aspect-ratio: 5/6;
-  gap: 5px;
-  touch-action: auto;
-}
-.five .cell {
-  cursor: default;
-  font-size: 9cqw;
-  background: #14171b;
-  border: 2px solid var(--line);
-}
-.five .typed {
-  border-color: var(--gold);
-}
 .keys {
   gap: clamp(3px, 1vw, 6px);
   justify-content: center;
@@ -444,21 +424,6 @@ button.action {
 .keys button.wide {
   flex: 1.6;
   font-size: 12px;
-}
-:is(.keys, .five) .mark0 {
-  background: #25282c;
-  color: #a9afb8;
-  border-color: transparent;
-}
-:is(.keys, .five) .mark1 {
-  background: var(--gold);
-  color: #211b0e;
-  border-color: transparent;
-}
-:is(.keys, .five) .mark2 {
-  background: var(--win);
-  color: #10251c;
-  border-color: transparent;
 }
 .rank {
   padding: 14px 8px;
@@ -778,7 +743,7 @@ button.action {
   --gold: #8a4511;
   --win: #216449;
 }
-[data-theme="Paper"] :is(.action, .keys .mark1, .keys .mark2, .five .mark1, .five .mark2) {
+[data-theme="Paper"] .action {
   color: white;
 }
 [data-theme="Paper"] #board {
@@ -788,7 +753,7 @@ button.action {
   color: #24568c;
 }
 [data-theme="Paper"]
-  :is(.five .typed, .circuit .cell, .cell.selected, .binary [data-v="1"], .binary [data-v="2"], .cell i) {
+  :is(.circuit .cell, .cell.selected, .binary [data-v="1"], .binary [data-v="2"], .cell i) {
   color: #fff;
 }
 [data-theme="Paper"] .circuit .cell.marked {
@@ -1150,15 +1115,6 @@ header .back {
 #board .linked {
   border-top: 2px solid var(--win);
 }
-#board.five {
-  width: min(83%, max(158px, calc(81svh - 270px)), 375px);
-}
-#surface:has(.five) {
-  height: auto;
-}
-.five .cell.mark1 {
-  font-size: 6cqw;
-}
 @media (max-width: 390px) {
   #play :is(.back, #info, .settings) {
     width: 33px;
@@ -1214,9 +1170,6 @@ header .back {
   }
   #board.counting {
     width: min(calc(100% - 40px), max(195px, 100svh - 145px), var(--scale));
-  }
-  #board.five {
-    width: min(95%, max(157px, calc(82svh - 90px)), 362px);
   }
   #surface:has(.jumble) {
     min-height: 0;

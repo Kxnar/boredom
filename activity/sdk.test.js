@@ -51,8 +51,22 @@ test("DiscordSDK performs handshake, ignores untrusted origins, and resolves aut
   onMessage({ origin: "https://discord.com", data: [1, { cmd: "AUTHORIZE", nonce: frame.nonce, data: { code: "c-123" } }] });
   assert.deepEqual(await authPromise, { code: "c-123" });
 
+  const invite = sdk.commands.openInviteDialog();
+  const request = sent.at(-1).msg[1];
+  assert.equal(request.cmd, "OPEN_INVITE_DIALOG");
+  onMessage({ origin: "https://discord.com", data: [1, { ...request, data: {} }] });
+  assert.deepEqual(await invite, {});
+
+  const url = "https://www.nytimes.com/2026/12/15/crosswords/wordle-review-2006.html";
+  const link = sdk.commands.openExternalLink({ url });
+  const external = sent.at(-1).msg[1];
+  assert.equal(external.cmd, "OPEN_EXTERNAL_LINK");
+  assert.deepEqual(external.args, { url });
+  onMessage({ origin: "https://discord.com", data: [1, { ...external, data: { opened: true } }] });
+  assert.deepEqual(await link, { opened: true });
+
   const failPromise = sdk.commands.authenticate({ access_token: "bad" });
-  const failNonce = sent[2].msg[1].nonce;
+  const failNonce = sent.at(-1).msg[1].nonce;
   onMessage({
     origin: "https://discord.com",
     data: [1, { cmd: "AUTHENTICATE", evt: "ERROR", nonce: failNonce, data: { message: "Denied" } }],

@@ -7,7 +7,9 @@ import json as jsonlib
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import aiohttp
@@ -20,6 +22,7 @@ from boredom.remix import WORDS
 
 from .arcade import Unavailable
 from .boards import DAILY, DISPLAY
+from .five import FiveArchive
 
 ROOT = Path(__file__).resolve().parent.parent / "activity"
 DISCORD = "https://discord.com/api/v10"
@@ -66,6 +69,8 @@ def board(active, *, resume=False):
             )
         return data
     if g.kind == "five":
+        data["hard"] = g.hard
+        data["practice"] = active.request.get("practice", False)
         if hasattr(g, "record_number") and (active.replay or g.done):
             data["record"] = {"day": g.record_day, "number": g.record_number}
         data["guesses"] = [[word, feedback(g.answer, word)] for word in g.guesses]
@@ -137,8 +142,14 @@ class Activity:
         self.secret = secret
         self.bot_token = token
         self.pending = {}
+        self.launches = {}
         self.sessions = {}
         self._calendar_cache = None
+        self.invites = {}
+
+    @cached_property
+    def five(self):
+        return FiveArchive(self.recaps)
 
     def prewarm(self, uid=None, username=None, kind=None):
         self.arcade.prewarm(uid, username, kind)
@@ -226,6 +237,8 @@ class Activity:
         }
 
     async def _attach_launch_data(self, response, session, kind, ranked, data):
+        if kind == "five":
+            return  # This archive does not need the ranked daily service.
         scores = None
         try:
             scores = await self._scores_data(session.uid, session.username)
@@ -249,6 +262,17 @@ class Activity:
         response["state"] = board(active, resume=True)
         response["scores"] = await self._scores_data(session.uid, session.username)
 
+    @contextmanager
+    def launching(self, uid):
+        # Discord can load the iframe before the launch callback returns its ID.
+        ready = self.launches[uid] = asyncio.Event()
+        try:
+            yield
+        finally:
+            ready.set()
+            if self.launches.get(uid) is ready:
+                del self.launches[uid]
+
     def remember(self, uid, instance, channel, kind, ranked=False):
         # LAUNCH_ACTIVITY has no custom payload. The callback identifies the
         # instance, and each participant may have requested a different game.
@@ -259,6 +283,7 @@ class Activity:
         now = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
         self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
+        self.invites = {k: v for k, v in self.invites.items() if v[0] > now}
 
     async def discord(self, path, auth=None, form=None):
         async with self.arcade.worker.http.request(
@@ -322,8 +347,14 @@ class Activity:
             self.recaps.remember(session.uid, session.username, session.avatar)
 
     async def launch(self, session, data=None, *, accept_gzip=False):
+        ready = self.launches.get(session.uid)
+        if ready:
+            await ready.wait()
         pending = self.pending.get(session.uid)
-        if pending and pending[1] == session.instance:
+        if pending and (pending[1] == session.instance or (
+            not pending[1] and session.confirmed and session.channel is not None
+            and pending[2] == str(session.channel)
+        )):
             # A signed-in Discord user and the bot's launch receipt agree.
             self.confirm(session, pending[2])
         elif not session.confirmed:
@@ -361,6 +392,9 @@ class Activity:
                 )
             return json(response, accept_gzip=accept_gzip)
         response = {"game": None}
+        invite = self.invites.get((session.channel, session.instance))
+        if invite:
+            return json({"game": "five", "day": invite[1]})
         if data and data.get("scores"):
             try:
                 response["scores"] = await self._scores_data(
@@ -400,6 +434,7 @@ class Activity:
                 data,
                 session.username,
                 session.channel,
+                instance=session.instance,
                 accept_gzip=accept_gzip,
             )
         except Unavailable as exc:
@@ -410,7 +445,7 @@ class Activity:
             raise web.HTTPBadRequest() from None
 
     async def play(
-        self, uid, action, data, username=None, channel=None, *, accept_gzip=False
+        self, uid, action, data, username=None, channel=None, *, instance=None, accept_gzip=False
     ):
         if action == "results":
             kind = data.get("game")
@@ -430,15 +465,40 @@ class Activity:
         kind = data.get("game")
         if not isinstance(kind, str):
             raise web.HTTPBadRequest()
+        if kind == "five":
+            # Channel comes from the verified launch receipt, never from the client.
+            room = str(channel) if channel else f"private-{uid}"
+            player = self.arcade.worker.player(
+                uid, archive.today().isoformat(), username
+            )
+            player = player.get("player_id", str(uid))
+            if action == "history":
+                invite = self.invites.get((channel, instance))
+                return json(
+                    {
+                        "history": self.five.history(room, player),
+                        "invite": invite[1] if invite else None,
+                    },
+                    accept_gzip=accept_gzip,
+                )
+            if action == "players" and isinstance(data.get("day"), str):
+                return json(
+                    await self.five.players(
+                        room, player, data["day"], data.get("since")
+                    ),
+                    accept_gzip=accept_gzip,
+                )
         if action == "replay":
             replay = await self.arcade.replay(uid, kind, data.get("day"), username=username)
+            if kind == "five":
+                self.five.resume(replay, room, player, data.get("retry") is True)
             return json(board(replay), accept_gzip=accept_gzip)
         if action == "open" and kind in DAILY:
             return json(
                 board(await self.arcade.open(uid, kind, username), resume=True),
                 accept_gzip=accept_gzip,
             )
-        if action not in ("move", "pause", "begin", "hint"):
+        if action not in ("move", "pause", "begin", "hint", "invite"):
             raise web.HTTPBadRequest()
         if data.get("replay") is not None:
             active = self.arcade.rounds.get((uid, "archive"))
@@ -454,10 +514,17 @@ class Activity:
             raise web.HTTPBadRequest()
         if not active or not self.arcade.current(active):
             raise Unavailable("Your session ended. Reopen the puzzle.")
+        if kind == "five" and active.request.get("room") != room:
+            raise Unavailable("Reopen this puzzle in your channel.")
         if active.revision != data.get("revision") or active.request["day"] != data.get(
             "day"
         ):
             return json(board(active, resume=True), 409, accept_gzip=accept_gzip)
+        if action == "invite":
+            if kind != "five" or not instance or not channel:
+                raise web.HTTPBadRequest()
+            self.invites[channel, instance] = (time.monotonic() + 1800, active.request["day"])
+            return json({})
         if action == "hint":
             game = active.game
             if not active.replay or game.done or kind == "ladder":
@@ -485,7 +552,13 @@ class Activity:
         if not isinstance(text, str) or not 1 <= len(text) <= 160 or not text.isascii():
             raise web.HTTPBadRequest()
         if not active.game.done:
+            if kind == "five":
+                before = len(active.game.guesses)
+                if not before:
+                    active.game.hard = options.get("hard") is True
             active.apply(text, options)
+            if kind == "five" and len(active.game.guesses) > before:
+                self.five.record(active, username or "Practice")
         if active.game.done:
             try:
                 await self.arcade.finish(active, channel)
@@ -532,6 +605,10 @@ class Activity:
             ctype = content_types[ext]
             assets[hashed] = (raw, gz, ctype, "public, max-age=31536000, immutable")
             assets[name] = (raw, gz, ctype, "no-cache")
+
+        # esbuild fingerprints the fonts. Only archive players request them.
+        for font in dist.glob("*.woff2"):
+            assets[font.name] = (font.read_bytes(), None, "font/woff2", "public, max-age=31536000, immutable")
 
         html_template = (ROOT / "index.html").read_text().replace("__APP_ID__", self.app_id)
         html_template = html_template.replace(
@@ -600,6 +677,8 @@ class Activity:
             if not entry:
                 raise web.HTTPNotFound()
             raw, gz, ctype, cache_control = entry
+            if gz is None:
+                return web.Response(body=raw, headers={"Cache-Control": cache_control}, content_type=ctype)
             headers = {"Cache-Control": cache_control, "Vary": "Accept-Encoding"}
             if "gzip" in request.headers.get("Accept-Encoding", ""):
                 headers["Content-Encoding"] = "gzip"

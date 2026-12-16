@@ -50,10 +50,15 @@ In Discord choose a game, then **Archive**, then a date. In chat,
 `/arcade archive` opens a game picker. Wordle uses the [Wordle answer history](https://github.com/eithan/wordlelist)
 from June 2021 onward. Each date plays its recorded answer. On days when
 the word changed, Wordle uses the revised answer. Wordle is archive-only in Discord.
+In the Activity, open `/wordle` and choose **Archive** to pick a date.
+**Invite friends** opens Discord's invite dialog. Players joining that Activity
+within 30 minutes start on the selected date. The calendar also lets you pick
+the same date independently. The bar chart compares first attempts in that
+channel. Retries leave the first score intact.
 Run the archive collector before starting the bot. In SSH, press **a**, pick
 a date, then a game. Use arrow keys to
 move, brackets to change months, braces to jump a year and Enter to
-select. Esc goes back. Replays are unranked and restart when reopened.
+select. Esc goes back. SSH and chat replays are unranked and restart when reopened.
 
 The archive stores solution data from AWA Games for each numbered
 LinkedIn puzzle, starting with each game's first release. The arcade
@@ -111,7 +116,7 @@ starts with fresh identities and scores unless you explicitly migrate both.
 | `/sudoku`, `/minisudoku`, `/mini-sudoku` | Mini Sudoku |
 | `/fusion`, `/sumbreak`, `/sum-break` | Sumbreak |
 | `/wend`, `/crossclimb`, `/pinpoint` | Activity-only daily puzzles. |
-| `/wordle` | Open the Wordle archive. Choose the boredom app if another app also offers `/wordle`. |
+| `/wordle` | Play Wordle immediately. Use Archive to change dates. Choose the boredom app if another app also offers `/wordle`. |
 | `/arcade archive` | Pick a past date and play an unranked remix in chat. |
 | `/arcade menu` | Open the private game picker in chat without launching the Activity. |
 | `/arcade play` | Use the private chat controls even when Activities are enabled. |
@@ -132,16 +137,19 @@ Older records have no server ID and stay off Discord leaderboards.
 Discord attempts reset at midnight Pacific. The clock starts on the first move.
 Leaving the board, switching away, and opening settings or help pause it.
 It also pauses after 60 seconds of inactivity. Wordle counts guesses only.
-Only a successful Wordle attempt saves the colour pattern. Reopen a game if
-its chat buttons expire after 15 minutes.
-Restarting the bot loses unfinished boards, but saved scores remain.
+The bot saves Wordle Activity guesses in its private SQLite database so players
+can resume. Others in the channel see usernames, colour grids and guess counts.
+Archive streaks count consecutive wins in completion order, regardless of date.
+Reopen a game if its chat buttons expire after 15 minutes.
+Restarting the bot loses other unfinished boards, but saved scores remain.
 Run just one copy of the bot per application. Keep the seed secret, game
 archive and generator stable across the answer window.
 
 ### Daily Discord results
 
 Each completed ranked daily posts a result card in the channel where it
-was finished. The message tags only the player who finished. Archive results stay private.
+was finished. The message tags only the player who finished. Archive results
+are never posted to chat automatically.
 
 The first successful Boredom command each Pacific day posts yesterday’s
 server recap in that channel. Days without wins are skipped. The bot

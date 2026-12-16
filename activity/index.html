@@ -16,7 +16,8 @@
       __TODAY__
     </script>
     <main>
-      <section id="home">
+      <div id="opening" role="status">Opening puzzle…</div>
+      <section id="home" hidden>
         <header>
           <strong id="logo" aria-label="boredom"></strong>
           <span id="date"></span><button class="settings" aria-label="Settings"></button>
@@ -92,5 +93,62 @@
       </dialog>
       <aside id="error" role="alert" hidden><span></span><button>Retry</button></aside>
     </main>
+    <section id="five" hidden aria-label="Wordle archive">
+      <div class="f-bar">
+        <button class="f-brand" title="All games" aria-label="boerdom · All games">boerdom</button>
+        <nav aria-label="Puzzle tools" hidden>
+          <button data-tool="archive" aria-label="Archive"></button>
+          <button data-tool="hint" aria-label="Hint"></button>
+          <button data-tool="stats" aria-label="Statistics"></button>
+          <button data-tool="help" aria-label="How to play"></button>
+          <button data-tool="settings" aria-label="Settings"></button>
+        </nav>
+      </div>
+      <div class="f-welcome">
+        <svg viewBox="0 0 60 60" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="57" height="57" rx="5" fill="white"/>
+          <path fill="#d3b237" d="M20 20h20v20H20z"/>
+          <path fill="#6aaa64" d="M40 20h18v33q0 5-5 5H7q-5 0-5-5V40h38Z"/>
+          <g stroke="black" stroke-width="3" fill="none">
+            <rect x="1.5" y="1.5" width="57" height="57" rx="5"/>
+            <path d="M20 2v56M40 2v56M2 20h56M2 40h56"/>
+          </g>
+        </svg>
+        <strong class="f-headline">Wordle</strong>
+        <div class="f-intro" role="status"></div>
+        <div class="f-load" hidden></div>
+        <div class="f-start" hidden>
+          <button class="f-primary">Play</button>
+          <button class="f-dates">Archive</button>
+        </div>
+        <div class="f-date"></div>
+      </div>
+      <div class="f-play" hidden>
+        <aside class="f-party" aria-label="Friends">
+          <button class="f-invite" aria-label="Invite friends">
+            <svg viewBox="0 0 44 44" aria-hidden="true">
+              <circle fill="var(--correct)" cx="22" cy="22" r="22"/>
+              <g fill="var(--paper)">
+                <circle cx="21" cy="20" r="5.2"/>
+                <path d="M12.5 32q0-5 4.3-7a7 7 0 0 0 8.4 0q4.3 2 4.3 7Z"/>
+                <path d="M29 12v5m-2.5-2.5h5" stroke="var(--paper)" stroke-width="1.6" stroke-linecap="round"/>
+              </g>
+            </svg>
+            <span>Invite<br/>friends</span>
+          </button>
+          <div class="f-friends"></div>
+        </aside>
+        <div class="f-space"><div class="f-grid" role="group" aria-label="Guesses"></div></div>
+        <div class="f-keys" role="group" aria-label="Onscreen keyboard"></div>
+      </div>
+      <dialog class="f-modal" aria-labelledby="f-title">
+        <div class="f-panel">
+          <button class="f-close" aria-label="Close"></button>
+          <h2 id="f-title"></h2>
+          <div class="f-content"></div>
+        </div>
+      </dialog>
+      <div class="f-toast" role="status" hidden></div>
+    </section>
   </body>
 </html>

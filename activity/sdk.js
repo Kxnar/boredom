@@ -68,6 +68,8 @@ export class DiscordSDK {
     this.commands = {
       authorize: (args) => send("AUTHORIZE", args),
       authenticate: (args) => send("AUTHENTICATE", args),
+      openExternalLink: (args) => send("OPEN_EXTERNAL_LINK", args),
+      openInviteDialog: () => send("OPEN_INVITE_DIALOG", {}),
     };
   }
 

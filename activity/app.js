@@ -1,3 +1,4 @@
+import { startFive } from "./five.js";
 import { bindLadder, reorderWithSwaps } from "./ladder.js";
 import * as fusion from "./fusion.js";
 import { extendPath, zipRoute } from "./trace.js";
@@ -66,7 +67,6 @@ const tips = {
   patches: "Drag a box or tap opposite corners",
   sudoku: "Pick a square, then a number",
   fusion: "Tap two neighbours or drag to merge",
-  five: "Guess a five-letter word",
 };
 const colors = ["#ffb695", "#8ab4fc", "#95dfb2", "#eed881", "#bdabfe", "#ff97b2", "#65d0d2"];
 const tile = (x, y, color, number = "") =>
@@ -118,7 +118,7 @@ const extras = {
   five: [
     "Wordle",
     "Choose a historical puzzle",
-    "Guess in six tries. Mint means the letter is in place, gold means it belongs elsewhere and grey means absent or already counted.",
+    "Guess a five-letter word in six tries.",
   ],
 };
 const allGames = { ...games, ...extras };
@@ -133,7 +133,7 @@ let ticket,
   busy = false,
   page = 0;
 let brush, queued, fromArchive, cancelDrag;
-let confirmedFusion;
+let confirmedFusion, five;
 const SNAP_KEY = "boredom-snap:" + appId;
 const CAL_KEY = "boredom-cal:" + appId;
 const AUTH_KEY = "boredom-auth:" + appId;
@@ -164,6 +164,9 @@ function duration(ms) {
   return [Math.floor(s / 60), s % 60].map((x) => String(x).padStart(2, "0")).join(":");
 }
 function show(view) {
+  $("opening").hidden = true;
+  five?.dispose();
+  five = null;
   cancelDrag?.();
   cancelDrag = null;
   for (const id of ["home", "detail", "play", "history"]) $(id).hidden = id !== view;
@@ -176,15 +179,18 @@ function show(view) {
   return ++page;
 }
 function error(e, retry) {
+  $("opening").hidden = true;
   $("error").hidden = false;
   $("error").querySelector("span").textContent = e.message;
   const b = $("error").querySelector("button");
   b.textContent = retry ? "Retry" : "Back to menu";
   b.onclick = retry || home;
 }
-async function api(action, body = {}) {
+async function api(action, body = {}, signal) {
   const abort = new AbortController();
-  const timeout = setTimeout(() => abort.abort(), 21000);
+  const cancel = () => abort.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = setTimeout(cancel, 21000);
   try {
     const res = await fetch("./api/" + action, {
       method: "POST",
@@ -207,12 +213,12 @@ async function api(action, body = {}) {
     if (res.status === 409 && data.kind) data.conflict = true;
     return data;
   } finally {
+    signal?.removeEventListener("abort", cancel);
     clearTimeout(timeout);
   }
 }
 let currentKind, historyData, chosenDay, cursor, held, keyboardFocus, prefs;
 const titleOf = (kind) => allGames[kind][0];
-const scoreText = (kind, row) => (kind === "five" ? row.guesses + "/6" : duration(row.elapsed_ms));
 const back = () => document.querySelector("section:not([hidden]) .back")?.click();
 const cog = icon(
   '<path d="M20 3v5m0 24v5M3 20h5m24 0h5M8 8l4 4m16 16 4 4M8 32l4-4m16-16 4-4" stroke="currentColor" stroke-width="6" stroke-linecap="round"/><circle cx="20" cy="20" r="11" fill="none" stroke="currentColor" stroke-width="6"/>',
@@ -257,9 +263,7 @@ $("info").onclick = () => {
   const note = document.createElement("p");
   note.className = "caption";
   note.textContent =
-    game.kind === "five"
-      ? "Only submitted guesses count. Take your time."
-      : "Timing starts on your first move. Leaving the board or opening help or settings pauses it. After a minute without moves it pauses automatically.";
+    "Timing starts on your first move. Leaving the board or opening help or settings pauses it. After a minute without moves it pauses automatically.";
   $("contents").append(note);
   if (touch.matches) return;
   const shortcuts = document.createElement("p");
@@ -295,7 +299,7 @@ function renderResults(kind, data) {
     const name = document.createElement("b");
     name.textContent = row.alias;
     const result = document.createElement("span");
-    result.textContent = scoreText(kind, row);
+    result.textContent = duration(row.elapsed_ms);
     line.append(position, portrait(row.alias, data.photos), name, result);
     container.append(line);
   }
@@ -316,7 +320,7 @@ async function showResults(kind) {
   }
 }
 for (const [kind, [name, subtitle]] of Object.entries(allGames)) {
-  const b = button("", () => (kind === "five" ? archiveMenu(kind) : details(kind)), "game");
+  const b = button("", () => (kind === "five" ? wordArchive() : details(kind)), "game");
   b.innerHTML =
     (icons[kind] ? icon(icons[kind]) : "") +
     "<span><strong>" +
@@ -344,7 +348,7 @@ function progress(snap, persist = true) {
     const a = snap.attempts?.[kind];
     $("mark-" + kind).textContent =
       a?.status === "won"
-        ? "✓ " + scoreText(kind, a)
+        ? "✓ " + duration(a.elapsed_ms)
         : { lost: "Out", started: a?.resumable || practice ? "Resume" : "Closed", abandoned: "Closed" }[
             a?.status
           ] || (pacificPuzzle(snap, kind) ? "Play" : "Pending");
@@ -468,13 +472,24 @@ function details(kind) {
       if (page === view && (!synced || practice)) return refreshScores();
     })
     .catch((e) => {
-      if (page === view && !snapshot) error(e, () => (kind === "five" ? archiveMenu(kind) : details(kind)));
+      if (page === view && !snapshot) error(e, () => details(kind));
     });
 }
 $("archive").onclick = $("past").onclick = () => archiveMenu(currentKind);
 document.querySelector("#detail .back").onclick = home;
-document.querySelector("#history .back").onclick = () =>
-  currentKind === "five" ? home() : details(currentKind);
+document.querySelector("#history .back").onclick = () => details(currentKind);
+
+function wordArchive(day, direct = false) {
+  show("five");
+  currentKind = "five";
+  five = startFive({
+    root: $("five"), api, home, day, direct, portrait, sdk: earlySdk,
+    calendar: async () => {
+      await connected;
+      return calendarSynced ? historyData : loadCalendar();
+    },
+  });
+}
 
 function loadCalendar() {
   if (calendarPromise) return calendarPromise;
@@ -521,10 +536,7 @@ function renderCalendar(data, kind) {
 async function archiveMenu(kind) {
   currentKind = kind;
   $("historyTitle").textContent = titleOf(kind) + " archive";
-  $("archiveHint").textContent =
-    kind === "five"
-      ? "Historical Wordle answers · Select a date to play unranked"
-      : "Select a date to play unranked";
+  $("archiveHint").textContent = "Select a date to play unranked";
   const view = show("history");
   game = gesture = null;
   if (historyData) {
@@ -648,7 +660,6 @@ function renderWords() {
 }
 
 function showGuess() {
-  if (game.kind === "five") return renderFive();
   if (game.kind === "link") {
     $("guess").textContent = word || "Letter or category";
     $("guess").classList.toggle("empty", !word);
@@ -675,10 +686,6 @@ function tick() {
   if (!game) return;
   updateHint();
   const el = $("metric");
-  if (game.kind === "five") {
-    el.textContent = game.guesses.length + "/6 guesses";
-    return;
-  }
   const delta = game.running ? Math.max(0, performance.now() - startTime) : 0;
   el.textContent = !prefs.timer
     ? ""
@@ -688,7 +695,7 @@ function tick() {
 setInterval(tick, 250);
 const identity = (g) => ({ game: g.kind, revision: g.revision, day: g.day, replay: g.replay });
 function beginGesture() {
-  if (game.kind === "five" || busy || (game.running && performance.now() - startTime < 60000)) return;
+  if (busy || (game.running && performance.now() - startTime < 60000)) return;
   if (game.running) game.elapsed += 60000;
   game.running = true;
   startTime = performance.now();
@@ -717,7 +724,7 @@ async function hint() {
   }
 }
 function pauseClock() {
-  if (!game || game.outcome || game.kind === "five") return;
+  if (!game || game.outcome) return;
   if (game.running) {
     game.elapsed += Math.min(60000, performance.now() - startTime);
     game.running = false;
@@ -797,7 +804,7 @@ async function openGame(kind, day = null, archived = false) {
     if (page === view) {
       busy = false;
       game = null;
-      error(e, () => (kind === "five" ? archiveMenu(kind) : details(kind)));
+      error(e, () => details(kind));
     }
   } finally {
     clearTimeout(slow);
@@ -937,15 +944,6 @@ function instructions() {
 }
 function render(keepGrid = false) {
   const { kind, outcome } = game;
-  if (game.record) {
-    $("remix").hidden = false;
-    $("remix").textContent =
-      "Wordle #" +
-      game.record.number +
-      " · " +
-      formatDay(game.record.day, { day: "numeric", month: "short", year: "numeric" }) +
-      (game.replay ? " · Unranked" : "");
-  }
   board.style.setProperty("--n", game.size);
   board.style.setProperty(
     "--scale",
@@ -958,14 +956,13 @@ function render(keepGrid = false) {
   cancelDrag?.();
   cancelDrag = null;
   if (game.prompt) renderWords();
-  else if (kind === "five") renderFive();
   else if (!keepGrid) renderGrid();
   if (outcome) {
     if (!game.replay && !practice && game.saved && !$("results").hasChildNodes()) {
       if (game.results) renderResults(kind, game.results);
       else showResults(kind);
     }
-    const score = kind === "five" ? game.guesses.length + "/6 guesses" : duration(game.elapsed);
+    const score = duration(game.elapsed);
     status(
       game.result + " · " + score + (!game.replay && !practice && !game.saved ? " · Save pending" : ""),
       outcome === "won" ? "good" : "warn",
@@ -1015,11 +1012,6 @@ function render(keepGrid = false) {
   if (prefs.keys && prefs.controls && !touch.matches)
     $("shortcuts").textContent = rows.slice(0, 2).join("\n");
   if (game.prompt) return;
-  if (kind === "five") {
-    keyboard();
-    if (game.replay && (prefs.controls || touch.matches)) controls([["Hint", hint]]);
-    return;
-  }
   if (!prefs.controls && !touch.matches) return;
   const tools = [];
   if (game.replay && (touch.matches || kind !== "trails")) tools.push(["Hint", hint]);
@@ -1069,39 +1061,22 @@ function controls(items) {
   $("controls").append(box);
   updateHint();
 }
-function renderFive() {
-  board.replaceChildren();
-  for (let y = 0; y < 6; y++)
-    for (let i = 0; i < 5; i++) {
-      const row = game.guesses[y];
-      const cell = document.createElement("div");
-      const value = row?.[0][i] || (y === game.guesses.length ? word[i] : "");
-      cell.className = "cell" + (row ? " mark" + row[1][i] : value ? " typed" : "");
-      cell.textContent = value && prefs.brackets && row?.[1][i] === 1 ? "[" + value + "]" : value || "";
-      board.append(cell);
-    }
-}
 function letter(key) {
   if (!game || game.outcome || busy) return;
-  const limit = game.kind === "five" ? 5 : game.kind === "link" ? 120
+  const limit = game.kind === "link" ? 120
     : game.prompt[game.selected].match(/_/g).length;
   if (key === "Enter") {
-    if (game.kind === "five" && word.length !== limit) status("Enter five letters", "warn");
-    else if (word.trim()) move(word.trim());
+    if (word.trim()) move(word.trim());
     return;
   }
   if (key === "Backspace") word = word.slice(0, -1);
   else if (word.length < limit) word += key;
-  if (game.kind === "five") status(tips.five);
-  else if (game.stage) status(game.clue);
+  if (game.stage) status(game.clue);
   showGuess();
 }
 function keyboard(numbers = game.kind === "ladder" && /^\d$/.test(game.initials[game.selected])) {
   for (const row of $("controls").querySelectorAll(".keys")) row.remove();
   const layout = numbers ? ["12345", "67890", "!<"] : ["QWERTYUIOP", "ASDFGHJKL", "!ZXCVBNM<"];
-  const marks = {};
-  for (const [guess, feedback] of game.guesses || [])
-    [...guess].forEach((v, i) => (marks[v] = Math.max(marks[v] ?? 0, feedback[i])));
   for (const keys of layout) {
     const row = document.createElement("div");
     row.className = keys[0] === "A" ? "keys middle" : "keys";
@@ -1110,7 +1085,7 @@ function keyboard(numbers = game.kind === "ladder" && /^\d$/.test(game.initials[
       const b = button(
         key === "<" ? "⌫" : name,
         () => letter(name),
-        name.length > 1 ? "wide" : prefs.keymarks && key in marks ? "mark" + marks[key] : "",
+        name.length > 1 ? "wide" : "",
       );
       b.setAttribute("aria-label", name);
       row.append(b);
@@ -1484,7 +1459,7 @@ board.oncontextmenu = (e) => {
   if (game && !game.prompt) e.preventDefault();
 };
 board.onpointerdown = (e) => {
-  if (!game || game.outcome || game.kind === "five" || !e.isPrimary || ![0, 2].includes(e.button)) return;
+  if (!game || game.outcome || !e.isPrimary || ![0, 2].includes(e.button)) return;
   if (game.finishing || gesture?.tile) return;
   const cell = e.target.closest("[data-i]");
   if (!cell) return;
@@ -1570,7 +1545,7 @@ board.onpointercancel = (e) => {
   if (gesture?.tile && gesture.tile.pointerId !== e.pointerId) return;
   if (gesture?.path) previewPath(game.path);
   gesture = null;
-  if (game && !game.prompt && game.kind !== "five") renderGrid();
+  if (game && !game.prompt) renderGrid();
 };
 board.onpointerup = (e) => {
   if (!gesture || !e.isPrimary) return;
@@ -1623,7 +1598,7 @@ const directions = {
 function navigate(event) {
   const key = event.key;
   if (event.target.matches("input,select")) return;
-  const view = document.querySelector("section:not([hidden])").id;
+  const view = document.querySelector("section:not([hidden])")?.id;
   const shortcuts = {
     detail: { a: "archive" },
     history: { "[": "prev", "]": "next" },
@@ -1702,6 +1677,7 @@ window.addEventListener("blur", () => {
 window.addEventListener("pagehide", pauseClock);
 window.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || $("sheet").open) return;
+  if (five) return five.keydown(e);
   const key = e.key;
   if (key === "Escape") {
     if (game && brush !== null) {
@@ -1810,8 +1786,16 @@ function applyScores(scores) {
 }
 async function connect() {
   if (practice) {
+    const day = new URLSearchParams(location.search).get("wordle");
+    if (day) {
+      let guest;
+      try { guest = sessionStorage.getItem("five-guest"); } catch {}
+      ticket = (await api("auth", { guest })).ticket;
+      try { sessionStorage.setItem("five-guest", ticket); } catch {}
+      return { game: "five", day };
+    }
     ticket = "local";
-    return {};
+    return day === "" ? { game: "five" } : {};
   }
   if (earlySdkError) throw earlySdkError;
   const sdk = earlySdk || new DiscordSDK(appId);
@@ -1823,14 +1807,13 @@ async function connect() {
     const saved = JSON.parse(sessionStorage.getItem(AUTH_KEY) || "null");
     if (saved?.instance === sdk.instanceId && saved.ticket && saved.access_token) {
       ticket = saved.ticket;
-      const [ok, launched] = await Promise.all([
-        sdk.commands.authenticate({ access_token: saved.access_token }),
-        api("launch", { scores: true, open: true }),
-      ]);
+      // A rejected cached login must leave the one-shot shortcut for fresh auth.
+      const ok = await sdk.commands.authenticate({ access_token: saved.access_token });
       if (ok) {
+        const launched = await api("launch", { scores: true, open: true });
         const hasScores = applyScores(launched.scores);
         prefetchCalendar();
-        return { game: launched.game, ranked: launched.ranked, state: launched.state, hasScores };
+        return { game: launched.game, day: launched.day, ranked: launched.ranked, state: launched.state, hasScores };
       }
     }
   } catch {
@@ -1867,41 +1850,30 @@ async function connect() {
   const launched = await api("launch", { scores: true, open: true });
   const hasScores = applyScores(launched.scores);
   prefetchCalendar();
-  return { game: launched.game, ranked: launched.ranked, state: launched.state, hasScores };
+  return { game: launched.game, day: launched.day, ranked: launched.ranked, state: launched.state, hasScores };
 }
-async function launchGame(kind, ranked, state = null, hasScores = false) {
+async function launchGame(kind, ranked, state = null, hasScores = false, day = null) {
   if (state && kind && games[kind]) return mountGame(state, kind, null, false);
-  if (kind === "five") return archiveMenu(kind);
+  if (kind === "five") return wordArchive(day, true);
   if (!kind || !games[kind]) {
-    if (hasScores) {
-      prefetchCalendar();
-      return;
-    }
+    if (hasScores) prefetchCalendar();
     return home();
   }
-  if (ranked) {
-    const a = snapshot?.attempts?.[kind];
-    if (hasScores && a && (a.status !== "started" || !a.resumable)) return details(kind);
-    return openGame(kind);
-  }
   const view = page;
-  if (!hasScores) {
-    const snap = await refreshScores();
-    if (page !== view) return;
-    if (pacificPuzzle(snap, kind) && (!snap.attempts[kind] || snap.attempts[kind].resumable))
-      return openGame(kind);
-    return details(kind);
-  }
-  if (pacificPuzzle(snapshot, kind) && (!snapshot.attempts[kind] || snapshot.attempts[kind].resumable))
-    return openGame(kind);
+  const snap = hasScores ? snapshot : ranked ? null : await refreshScores();
+  if (page !== view) return;
+  const attempt = snap?.attempts?.[kind];
+  if (attempt && (attempt.status !== "started" || !attempt.resumable))
+    return ranked ? details(kind) : openGame(kind, snap.day);
+  if (ranked || attempt?.resumable || pacificPuzzle(snap, kind)) return openGame(kind);
   return details(kind);
 }
 const connected = connect();
 connected
-  .then(({ game: kind, ranked, state, hasScores }) => {
+  .then(({ game: kind, ranked, state, hasScores, day }) => {
     if (practice) prefetchCalendar();
     if (page !== 0) return;
-    return launchGame(kind, ranked, state, hasScores);
+    return launchGame(kind, ranked, state, hasScores, day);
   })
   .catch(() => error(new Error("Open boredom inside Discord to sign in."), () => location.reload()));
 document.addEventListener("visibilitychange", async () => {
@@ -1909,11 +1881,11 @@ document.addEventListener("visibilitychange", async () => {
     pauseClock();
     return;
   }
-  if (!ticket || practice) return;
+  if (!ticket || practice || page === 0) return;
   try {
     const launch = await api("launch", { scores: true, open: true });
     const hasScores = applyScores(launch.scores);
-    if ("game" in launch) await launchGame(launch.game, launch.ranked, launch.state, hasScores);
+    if ("game" in launch) await launchGame(launch.game, launch.ranked, launch.state, hasScores, launch.day);
   } catch {
     error(new Error("Reconnect to Discord to continue."), () => location.reload());
   }

@@ -310,7 +310,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
             shortcuts.update(wend="trails", crossclimb="ladder", pinpoint="link")
         for name, kind in shortcuts.items():
             title = (
-                "Choose a past Wordle puzzle"
+                "Play a past Wordle puzzle"
                 if kind == "five"
                 else f"Play today's {DISPLAY[kind]} in boredom"
                 if kind
@@ -327,7 +327,12 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                 # This must be the initial response. Don't wait on D1 or
                 # start the user's timer before the Activity connects.
                 try:
-                    result = await interaction.response.launch_activity()
+                    with self.activity.launching(interaction.user.id):
+                        result = await interaction.response.launch_activity()
+                        instance = result.activity_id or getattr(result.resource, "id", None)
+                        self.activity.remember(
+                            interaction.user.id, instance, interaction.channel_id, kind, ranked
+                        )
                 except discord.HTTPException as error:
                     # Discord can consume the interaction even on a failed launch.
                     log.warning(
@@ -339,18 +344,19 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                     if error.code in (10062, 40060) or interaction.response.is_done():
                         return
                 else:
-                    instance = result.activity_id or getattr(
-                        result.resource, "id", None
-                    )
-                    self.activity.remember(
-                        interaction.user.id, instance, interaction.channel_id, kind, ranked
-                    )
                     self.activity.prewarm(
                         interaction.user.id, getattr(interaction.user, "name", None), kind
                     )
                     return
             if kind == "five":
-                await show_archive(interaction, self.arcade, kind)
+                await interaction.response.defer(ephemeral=True)
+                days = await asyncio.to_thread(wordle.dates)
+                if not days:
+                    raise Unavailable("No past puzzles stored yet.")
+                active = await self.arcade.replay(interaction.user.id, kind, days[-1])
+                await interaction.edit_original_response(
+                    content=active.content(), view=Panel(self.arcade, active)
+                )
             elif kind in DAILY and kind not in TITLES:
                 await interaction.response.send_message(
                     "This game needs the Discord Activity.", ephemeral=True

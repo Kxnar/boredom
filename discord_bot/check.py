@@ -230,12 +230,43 @@ class Games(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(group.arcade.rounds)
 
+    async def test_shortcut_while_discord_is_launching(self):
+        from .activity import Session
+
+        service = Activity(Arcade(Practice()), 1, 13, "", "")
+        session = Session(123, "i-1", time.monotonic() + 60)
+        with service.launching(123):
+            request = asyncio.create_task(service.launch(session))
+            await asyncio.sleep(0)
+            self.assertFalse(request.done())
+            service.remember(123, "i-1", 77, "five")
+        self.assertEqual(json.loads((await request).text)["game"], "five")
+        self.assertFalse(service.launches)
+        service.remember(123, None, 78, "binary")
+        self.assertEqual(json.loads((await service.launch(session)).text), {})
+        service.remember(123, None, 77, "crowns")
+        self.assertEqual(json.loads((await service.launch(session)).text)["game"], "crowns")
+        self.assertEqual(json.loads((await service.launch(session)).text), {})
+
+    async def test_wordle_chat_shortcut_opens_latest_board(self):
+        group = Boredom(self.worker)
+        event = SimpleNamespace(
+            user=SimpleNamespace(id=123), response=AsyncMock(), edit_original_response=AsyncMock()
+        )
+        with patch("boredom.wordle.dates", return_value=["2021-06-19", "2021-06-20"]), patch(
+            "boredom.wordle.archive.read", return_value=[("STARE",)]
+        ):
+            await group.launch(event, "five")
+        panel = event.edit_original_response.await_args.kwargs["view"]
+        self.assertIsInstance(panel, Panel)
+        self.assertEqual(panel.game.request["day"], "2021-06-20")
+
     async def test_activity_failure_and_chat_menu(self):
         group = Boredom(self.worker)
         group.activity = Activity(group.arcade, 1, 13, "secret", "bot")
         response = AsyncMock()
         response.is_done = lambda: False
-        event = SimpleNamespace(response=response)
+        event = SimpleNamespace(response=response, user=SimpleNamespace(id=123))
 
         def failure(code):
             return discord.HTTPException(
@@ -715,6 +746,108 @@ class Games(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(ValueError),
         ):
             wordle.game("2021-06-19", "abc")
+
+    async def test_archive_friends_see_colours_only_and_first_attempt_survives(self):
+        from .recap import Recaps
+
+        recaps = Recaps(self.worker, 13, ":memory:")
+        self.addAsyncCleanup(recaps.close)
+        service = Activity(Arcade(self.worker), 1, 13, "", "", recaps)
+        self.enterContext(
+            patch("boredom.wordle.archive.read", return_value=[("STARE",)])
+        )
+        day = "2021-06-19"
+
+        async def send(action, uid=11, room=77, **body):
+            response = await service.play(
+                uid, action, {"game": "five", "day": day, **body}, f"guest{uid}", room
+            )
+            return json.loads(response.text)
+
+        async def move(state, word, **options):
+            return await send(
+                "move",
+                replay=state["replay"],
+                revision=state["revision"],
+                move=word,
+                options=options,
+            )
+
+        state = await send("replay")
+        self.assertNotIn("STARE", str(state))
+        state = await move(state, "ZZZZZ")
+        self.assertFalse(state["guesses"])
+        self.assertEqual((await send("history"))["history"], {})
+        pending = asyncio.create_task(send("players", uid=12, since="0"))
+        await asyncio.sleep(0)
+        state = await move(state, "SLANT", hard=True)
+        board = await asyncio.wait_for(pending, 1)
+        self.assertEqual(
+            board["players"],
+            [
+                {
+                    "name": "guest11",
+                    "me": False,
+                    "hard": True,
+                    "outcome": None,
+                    "marks": "20201",
+                }
+            ],
+        )
+        self.assertNotIn("SLANT", str(board))
+        self.assertNotIn("STARE", str(board))
+        self.assertFalse((await send("players", uid=12, room=78))["players"])
+        self.assertFalse((await send("players", uid=12, day="2021-06-20"))["players"])
+        self.assertFalse((await send("history", uid=12))["history"])
+        with self.assertRaises(Unavailable):
+            await send(
+                "move", room=78, replay=state["replay"], revision=1, move="STARE"
+            )
+        # A new Activity process can resume from the bot's private database.
+        service = Activity(Arcade(self.worker), 1, 13, "", "", recaps)
+        state = await send("replay", retry=True)
+        self.assertEqual(state["guesses"][0][0], "SLANT")
+        self.assertTrue(state["hard"])
+        state = await move(state, "PRICE", hard=False)
+        self.assertEqual(len(state["guesses"]), 1)
+        state = await move(state, "STARE")
+        self.assertEqual(state["outcome"], "won")
+        self.assertFalse(state["saved"])  # No daily ranking or channel post.
+        retry = await send("replay", retry=True)
+        self.assertTrue(retry["practice"])
+        self.assertEqual((await move(retry, "STARE"))["outcome"], "won")
+        self.assertEqual((await send("history"))["history"][day], [2, "won"])
+        self.assertEqual(len((await send("replay"))["guesses"]), 2)
+        self.assertTrue((await send("players"))["players"][0]["me"])
+        self.assertEqual((await send("replay", room=78))["guesses"], [])
+
+    async def test_five_invites_are_scoped_to_verified_instance_and_channel(self):
+        from .activity import Session
+
+        service = Activity(Arcade(Practice()), 1, 13, "", "")
+        self.addCleanup(service.five.db.close)
+        self.enterContext(
+            patch("boredom.wordle.archive.read", return_value=[("STARE",)])
+        )
+        body = {"game": "five", "day": "2021-06-19"}
+        state = json.loads((await service.play(1, "replay", body, channel=77)).text)
+        body.update(replay=state["replay"], revision=0)
+        await service.play(1, "invite", body, channel=77, instance="a")
+
+        async def join(instance, channel):
+            service.discord = AsyncMock(
+                return_value={
+                    "location": {"guild_id": "13", "channel_id": str(channel)},
+                    "users": ["2"],
+                    "instance_id": instance,
+                }
+            )
+            session = Session(2, instance, time.monotonic() + 60)
+            return json.loads((await service.launch(session)).text)
+
+        self.assertEqual(await join("a", 77), {"game": "five", "day": body["day"]})
+        self.assertEqual(await join("a", 78), {"game": None})
+        self.assertEqual(await join("b", 77), {"game": None})
 
     async def test_results_are_postgame_only(self):
         worker = Practice()
