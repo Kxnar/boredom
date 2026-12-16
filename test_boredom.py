@@ -213,6 +213,24 @@ class TestPlay(unittest.TestCase):
         self.assertEqual(g.pieces, [])
         self.assertIn("one clue", g.note)
 
+    def test_patches_single_click(self):
+        app = App("weekend", "patches")
+        g = app.game
+        i = next(i for i, (area, _) in g.labels.items() if area == 1)
+        app.mouse(i, 0, False)
+        app.mouse(i, 0, True)
+        self.assertEqual(g.pieces, [{i}])
+        self.assertIsNone(g.pick)
+        app.mouse(i, 0, False)
+        app.mouse(i, 0, True)
+        self.assertEqual(g.pieces, [])
+        g.undo()
+        self.assertEqual(g.pieces, [{i}])
+        j = next(j for j, (area, _) in g.labels.items() if area > 1)
+        app.mouse(j, 0, False)
+        app.mouse(j, 0, True)
+        self.assertEqual(g.pick, j)
+
     def test_all_mouse_targets(self):
         for k in prefs.PUBLIC:
             a = App("weekend", k)

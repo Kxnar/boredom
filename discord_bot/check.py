@@ -6,7 +6,7 @@ import os
 import tempfile
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -19,10 +19,10 @@ from boredom import archive
 from boredom.games import Game
 from boredom.puzzles import square
 
-from .__main__ import SHORTCUTS, Boredom, Menu, Move, Panel, show_archive
+from .__main__ import SHORTCUTS, Boredom, Menu, Move, Panel, PlayToday, show_archive
 from .activity import Activity
 from .arcade import Arcade, Round, Unavailable, Worker, comparison
-from .boards import TITLES, yesterday
+from .boards import DAILY, TITLES, yesterday
 from .preview import Practice
 
 
@@ -50,7 +50,12 @@ def solution(g):
 
 class Games(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        # Unit tests use an invented answer and never need the real private database.
+        from test_archive import samples
+
+        puzzles = samples()
+        self.enterContext(patch.object(archive, "today", return_value=date(2026, 12, 8)))
+        self.enterContext(patch.object(archive, "lookup", side_effect=lambda day, kind: puzzles[kind]))
+        self.enterContext(patch.object(archive, "confirmed", return_value=list(DAILY)))
         self.enterContext(
             patch(
                 "boredom.wordle.daily", side_effect=lambda day, seed: Game("five", seed)
@@ -81,24 +86,58 @@ class Games(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(game.outcome, "won", active.content())
                     self.assertLess(len(active.content()), 2000)
 
-    def test_unlock_and_seed(self):
-        self.assertEqual(
-            self.worker.daily_seed("2026-12-15"), "013eb18ef2785acd78ecd579"
-        )
+    def test_yesterday_uses_dated_answers(self):
         for kind in TITLES:
-            self.assertIn(
-                "unlock",
-                yesterday(
-                    kind,
-                    datetime(2026, 1, 1, 0, 59, tzinfo=UTC),
-                    self.worker.daily_seed,
-                ),
-            )
-            answer = yesterday(
-                kind, datetime(2026, 1, 1, 1, tzinfo=UTC), self.worker.daily_seed
-            )
-            self.assertIn("2025-12-31", answer)
+            answer = yesterday(kind, date(2026, 1, 1))
+            archive.lookup.assert_called_with("2025-12-31", kind)
+            self.assertIn("2025-12-31 PT", answer)
             self.assertLess(len(answer), 2000)
+
+    async def test_pacific_daily_uses_archive_and_never_falls_back(self):
+        worker = Practice()
+        arcade = Arcade(worker)
+        with patch.object(archive, "lookup", return_value=None), self.assertRaises(Unavailable):
+            await arcade.open(1, "binary")
+        self.assertFalse(worker.attempts)
+        active = await arcade.open(1, "binary")
+        self.assertEqual(active.request["day"], "2026-12-08")
+        with self.assertRaises(Unavailable):
+            await arcade.replay(1, "binary", "2026-12-08")
+        with patch.object(archive, "today", return_value=date(2026, 12, 9)):
+            self.assertFalse(arcade.current(active))
+            replay = await arcade.replay(1, "binary", "2026-12-08")
+            self.assertEqual(replay.game.board, active.game.board)
+            self.assertEqual(replay.game.links, active.game.links)
+
+    async def test_word_replay_hints(self):
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        for kind in ("trails", "link"):
+            data = {"day": "2026-12-07", "game": kind}
+            state = json.loads((await service.play(1, "replay", data)).text)
+            data.update(revision=state["revision"], replay=state["replay"])
+            hint = json.loads((await service.play(1, "hint", data)).text)
+            self.assertTrue(hint["hint"])
+
+    async def test_daily_retry_preserves_the_ranked_result(self):
+        worker = Practice()
+        arcade = Arcade(worker)
+        day = archive.today().isoformat()
+        with self.assertRaises(Unavailable):
+            await arcade.replay(1, "crowns", day)
+        daily = await arcade.open(1, "crowns")
+        for token in solution(daily.game).split():
+            daily.apply(token)
+        await arcade.finish(daily)
+        result = worker.attempts["crowns"].copy()
+        retry = await arcade.replay(1, "crowns", day)
+        self.assertTrue(retry.replay)
+        self.assertIs(arcade.rounds[1, "crowns"], daily)
+        self.assertFalse(retry.game.done)
+        for token in solution(retry.game).split():
+            retry.apply(token)
+        await arcade.finish(retry)
+        self.assertTrue(retry.game.done)
+        self.assertEqual(worker.attempts["crowns"], result)
 
     async def test_commands_and_inputs(self):
         client = discord.Client(intents=discord.Intents.none())
@@ -110,7 +149,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
             {o["name"] for o in definitions},
             {"play", "ssh", "compare", "ranks", "answers", "archive", "menu"},
         )
-        self.assertEqual(len(definitions[0]["options"][0]["choices"]), 7)
+        self.assertEqual(len(definitions[0]["options"][0]["choices"]), 6)
 
         async def respond(path, data):
             if path == "session":
@@ -118,16 +157,16 @@ class Games(unittest.IsolatedAsyncioTestCase):
             if path == "attempts/start":
                 return data
             self.assertEqual(path, "attempts/finish")
-            self.assertNotIn(game.game.answer, str(data))
-            self.assertEqual(data["feedback"], "22222")
+            self.assertNotIn("solution", data)
+            self.assertIsNone(data["feedback"])
             return {}
 
         self.worker.post = AsyncMock(side_effect=respond)
         arcade = group.arcade
-        game = await arcade.open(123, "five")
-        self.assertIs(game, await arcade.open(123, "five"))
+        game = await arcade.open(123, "crowns")
+        self.assertIs(game, await arcade.open(123, "crowns"))
         panel = Panel(arcade, game)
-        self.assertEqual([b.label for b in panel.children], ["Guess"])
+        self.assertEqual([b.label for b in panel.children], ["Move", "Undo"])
         modal = Move(panel)
         modal.text._value = solution(game.game)
         interaction = SimpleNamespace(
@@ -175,13 +214,20 @@ class Games(unittest.IsolatedAsyncioTestCase):
             [b.label for b in menu.children], [*TITLES.values(), "Archive"]
         )
         group.activity = Activity(group.arcade, 1, 13, "secret", "bot")
-        for name, kind in {"boredom": None, **SHORTCUTS}.items():
+        tree.clear_commands(guild=guild)
+        group.register(tree, guild)
+        extra = {"wend": "trails", "crossclimb": "ladder", "pinpoint": "link"}
+        for name, kind in {"boredom": None, **SHORTCUTS, **extra}.items():
             command = tree.get_command(name, guild=guild)
             self.assertEqual(command.parameters, [])
             event.data["name"] = name
             await command.callback(event)
-            self.assertEqual(group.activity.pending[123][1:], ("i-1", "77", kind))
-        self.assertEqual(event.response.launch_activity.await_count, 1 + len(SHORTCUTS))
+            self.assertEqual(
+                group.activity.pending[123][1:], ("i-1", "77", kind, False)
+            )
+        self.assertEqual(
+            event.response.launch_activity.await_count, 1 + len(SHORTCUTS) + len(extra)
+        )
         self.assertFalse(group.arcade.rounds)
 
     async def test_activity_failure_and_chat_menu(self):
@@ -227,7 +273,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/api/{action}", service.api)
         service.remember(123, "i-1", 77, "binary")
-        service.remember(456, "i-1", 77, "five")
+        service.remember(456, "i-1", 77, "crowns")
         async with TestClient(TestServer(app)) as client:
 
             async def post(action, data, key="", status=200):
@@ -240,9 +286,9 @@ class Games(unittest.IsolatedAsyncioTestCase):
                 if status == 200:
                     return await response.json()
 
-            await post("open", {"game": "five"}, status=401)
+            await post("open", {"game": "crowns"}, status=401)
             first_ticket = ""
-            for uid, kind in [(123, "binary"), (456, "five"), (789, None)]:
+            for uid, kind in [(123, "binary"), (456, "crowns"), (789, None)]:
                 service.discord = AsyncMock(
                     side_effect=[
                         {"access_token": "token"},
@@ -256,7 +302,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(service.sessions[ticket].uid, uid)
                 self.assertEqual(auth.get("game"), kind)
                 if kind is None:
-                    await post("open", {"game": "five"}, ticket, 403)
+                    await post("open", {"game": "crowns"}, ticket, 403)
                     service.discord = AsyncMock(
                         return_value={
                             "location": {"guild_id": "99"},
@@ -281,14 +327,14 @@ class Games(unittest.IsolatedAsyncioTestCase):
                     }.isdisjoint(state)
                 )
                 active = service.arcade.rounds[uid, kind]
-                self.assertNotIn(active.game.seed, json.dumps(state))
+                self.assertEqual(active.game.day, state["day"])
                 payload = {
                     "day": state["day"],
                     "game": kind,
                     "revision": state["revision"],
                     "move": solution(active.game),
                 }
-                if kind == "five":
+                if kind == "crowns":
                     await post("move", payload, first_ticket, 409)
                     self.assertFalse(active.game.done)
                 else:
@@ -324,6 +370,27 @@ class Games(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(state["saved"])
             self.assertEqual(state["outcome"], "won")
 
+    async def test_fusion_resume_and_conflict_restore_each_batched_undo(self):
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        data = {"game": "fusion"}
+        initial = json.loads((await service.play(77, "open", data)).text)
+        self.assertEqual(initial["history"], [])
+        data.update(day=initial["day"], revision=initial["revision"], move="A1:B1 B1:B2")
+        merged = json.loads((await service.play(77, "move", data)).text)
+        self.assertNotIn("history", merged)
+        resumed = json.loads((await service.play(77, "open", data)).text)
+        conflict = await service.play(77, "move", data)
+        self.assertEqual(conflict.status, 409)
+        self.assertEqual(json.loads(conflict.text)["history"], resumed["history"])
+        self.assertEqual(len(resumed["history"]), 2)
+        self.assertEqual(resumed["history"][0], initial["cells"])
+        state = resumed
+        for cells in reversed(resumed["history"]):
+            data.update(revision=state["revision"], move="undo")
+            state = json.loads((await service.play(77, "move", data)).text)
+            self.assertEqual(state["cells"], cells)
+        self.assertFalse(state["undo"])
+
     async def test_archive_chat_calendar_and_activity_share_unranked_board(self):
         day = "2026-12-04"
         service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
@@ -343,7 +410,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
         )
         await show_archive(click, service.arcade)
         choices = click.response.edit_message.await_args.kwargs["view"]
-        await next(b for b in choices.children if b.label == "Crowns").callback(click)
+        await next(b for b in choices.children if b.label == "Queens").callback(click)
         calendar = click.response.edit_message.await_args.kwargs["view"]
         pick = next(b for b in calendar.children[5:] if not b.disabled)
         self.assertEqual(pick.label, "Fri 4")
@@ -388,7 +455,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_drag_and_guess_only_scoring(self):
         service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
-        for kind in ("circuit", "five"):
+        for kind in ("circuit",):
             active = await service.arcade.open(123, kind)
             data = {"game": kind, "revision": 0, "day": active.request["day"]}
             with patch("discord_bot.arcade.time.monotonic", return_value=100) as now:
@@ -404,14 +471,88 @@ class Games(unittest.IsolatedAsyncioTestCase):
             result = service.arcade.worker.attempts[kind]
             self.assertTrue(state["saved"])
             self.assertFalse(state["running"])
-            if kind == "five":
-                self.assertIsNone(result["elapsed_ms"])
-                self.assertIsNone(state["elapsed"])
-                self.assertEqual(result["guesses"], 1)
-                self.assertNotIn("points", active.content())
-                self.assertNotIn("00:07", active.content())
+            self.assertEqual(result["elapsed_ms"], 7000)
+        with self.assertRaises(Unavailable):
+            await service.arcade.open(123, "five")
+
+    async def test_wend_drag_replaces_taps_and_releases_incomplete_words(self):
+        active = await Arcade(Practice()).open(1, "trails")
+        game = active.game
+        word, other = game.solution[:2]
+        active.apply(square(other[0], game.n))
+        self.assertEqual(game.path, other[:1])
+        active.apply("trace " + square(word[0], game.n))
+        self.assertEqual(game.path, [])
+        self.assertEqual(game.found, [])
+        active.apply(square(other[0], game.n))
+        active.apply("trace " + " ".join(square(i, game.n) for i in word))
+        self.assertEqual(game.found, [word])
+        active.apply("undo")
+        self.assertEqual(game.found, [])
+        self.assertEqual(game.path, [])
+
+    async def test_ladder_drag_inserts_but_two_taps_swap(self):
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        puzzle = archive.BOARDS["2026-12-15"]["ladder"] | {"order": (2, 1, 4, 5, 3)}
+        with patch.object(archive, "lookup", return_value=puzzle):
+            active = await service.arcade.open(1, "ladder")
+        game = active.game
+        for word in ("SEAM", "SLAM", "BEAR", "BEAN", "SEAR"):
+            active.apply(word)
+        self.assertEqual(game.stage, "sort")
+        active.apply("reorder 1 4")
+        active.apply("reorder 2 7")
+        self.assertEqual(game.order, [2, 1, 4, 5, 3])
+        active.apply("reorder 2 5")
+        self.assertEqual(game.order, [1, 4, 5, 2, 3])
+        self.assertEqual(len(game.history), 1)
+        active.apply("reorder 5 2")
+        self.assertEqual(game.order, [2, 1, 4, 5, 3])
+        active.apply("2 3")
+        self.assertEqual(game.order, [1, 2, 4, 5, 3])
+        payload = dict(game="ladder", revision=active.revision, day=active.request["day"])
+        result = await service.play(1, "move", payload | {"move": "reorder 6 4"})
+        state = json.loads(result.text)
+        self.assertEqual(state["revision"], payload["revision"] + 1)
+        self.assertEqual(state["stage"], "ends")
+        self.assertEqual(game.order, [1, 2, 3, 4, 5])
+
+    async def test_activity_only_dailies(self):
+        service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
+        self.assertEqual(len(DAILY), 9)
+        for kind in ("trails", "link", "ladder"):
+            self.assertNotIn(kind, TITLES)
+            active = await service.arcade.open(1, kind)
+            g = active.game
+            if kind == "trails":
+                commands = [
+                    " ".join(square(i, g.n) for i in path) for path in g.solution
+                ]
+            elif kind == "ladder":
+                commands = [g.rungs[i][0] for i in g.order]
+                order = g.order.copy()
+                for i, target in enumerate(g.middle):
+                    if order in (g.middle, g.middle[::-1]):
+                        break
+                    j = order.index(target)
+                    if j != i:
+                        commands.append(f"{i + 2} {j + 2}")
+                        order[i], order[j] = order[j], order[i]
+                ends = [g.rungs[0][0], g.rungs[-1][0]]
+                commands.extend(ends if order == g.middle else ends[::-1])
             else:
-                self.assertEqual(result["elapsed_ms"], 7000)
+                commands = g.targets
+            for move in commands:
+                payload = {
+                    "game": kind,
+                    "day": active.request["day"],
+                    "revision": active.revision,
+                    "move": move,
+                }
+                await service.play(1, "move", payload)
+            self.assertEqual(g.outcome, "won")
+            self.assertTrue(active.saved)
+            self.assertIs(active, await service.arcade.open(1, kind))
 
     async def test_preferences_and_archive_validation(self):
         service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
@@ -461,11 +602,9 @@ class Games(unittest.IsolatedAsyncioTestCase):
     async def test_recap_once_across_parallel_requests_and_restarts(self):
         from datetime import timedelta
 
-        from .__main__ import PlayToday
-        from .arcade import utcnow
         from .recap import Recaps
 
-        day = (utcnow().date() - timedelta(days=1)).isoformat()
+        day = (archive.today() - timedelta(days=1)).isoformat()
         users = [(123, "ada"), (234, "sam")]
         ids = [self.worker.player(uid, day, name)["player_id"] for uid, name in users]
         rows = [
@@ -530,10 +669,9 @@ class Games(unittest.IsolatedAsyncioTestCase):
     async def test_empty_recap_and_safe_mentions(self):
         from datetime import timedelta
 
-        from .arcade import utcnow
         from .recap import Recaps, summary
 
-        day = (utcnow().date() - timedelta(days=1)).isoformat()
+        day = (archive.today() - timedelta(days=1)).isoformat()
         self.worker.post = AsyncMock(return_value={"wins": [], "day": day, "streak": 0})
         channel = SimpleNamespace(guild=SimpleNamespace(id=13), send=AsyncMock())
         recaps = Recaps(self.worker, 13, ":memory:")
@@ -583,15 +721,123 @@ class Games(unittest.IsolatedAsyncioTestCase):
         service = Activity(Arcade(worker), 1, 13, "secret", "bot")
         daily = await service.arcade.open(10, "crowns")
         menu = json.loads((await service.play(10, "scores", {})).text)
-        self.assertEqual(set(menu), {"alias", "attempts", "day"})
+        self.assertEqual(
+            set(menu), {"alias", "attempts", "day", "pacific", "supplied", "confirmed"}
+        )
         with self.assertRaises(web.HTTPForbidden):
             await service.play(10, "results", {"game": "crowns"})
         daily.apply(solution(daily.game))
         await daily.save(worker)
         with self.assertRaises(web.HTTPForbidden):
-            await service.play(10, "results", {"game": "five"})
+            await service.play(10, "results", {"game": "binary"})
         ranks = json.loads((await service.play(10, "results", {"game": "crowns"})).text)
         self.assertEqual(set(ranks), {"rows", "alias", "photos"})
+
+    async def test_result_buttons_launch_the_matching_daily_for_the_clicker(self):
+        from .recap import Recaps
+
+        group = Boredom(self.worker)
+        group.activity = Activity(group.arcade, 1, 13, "secret", "bot")
+        recaps = Recaps(self.worker, 13, ":memory:")
+        self.addAsyncCleanup(recaps.close)
+        recaps.download = AsyncMock()
+        click = SimpleNamespace(
+            user=SimpleNamespace(id=456, name="fern", avatar=None),
+            client=SimpleNamespace(recaps=recaps),
+            channel_id=77,
+            guild_id=13,
+            response=AsyncMock(),
+        )
+        click.response.launch_activity.return_value = SimpleNamespace(activity_id="i-1")
+        ids = set()
+        for kind in (None, *DAILY):
+            view = PlayToday(group, 13, kind)
+            self.assertTrue(view.is_persistent())
+            (button,) = view.children
+            self.assertEqual(button.label, "Play now!")
+            self.assertEqual(button.style, discord.ButtonStyle.primary)
+            self.assertNotIn(button.custom_id, ids)
+            ids.add(button.custom_id)
+            await button.callback(click)
+            self.assertEqual(
+                group.activity.pending.pop(456)[1:], ("i-1", "77", kind, True)
+            )
+        click.guild_id = 14
+        await button.callback(click)
+        self.assertFalse(group.activity.pending)
+
+    def test_daily_images_use_game_logos(self):
+        from PIL import Image
+
+        from .cards import result_card
+
+        logos = set()
+        icon = (560, 224, 800, 412)
+        for kind in DAILY:
+            with Image.open(result_card("fern", kind, 38928, True, None)) as card:
+                self.assertEqual(card.size, (1024, 560))
+                for edge in ((0, 0, 160, 560), (864, 0, 1024, 560)):
+                    self.assertEqual(len(card.crop(edge).getcolors() or []), 1)
+                self.assertIn(
+                    (245, 246, 249),
+                    card.crop((520, 422, 840, 490)).get_flattened_data(),
+                )
+                logos.add(card.crop(icon).tobytes())
+        self.assertEqual(len(logos), len(DAILY))
+        with Image.open(result_card("fern", "link", 0, False, b"bad")) as card:
+            self.assertIn(card.crop(icon).tobytes(), logos)
+
+    async def test_daily_card_once_in_verified_channel_and_never_for_archives(self):
+        from .recap import Recaps
+
+        recaps = Recaps(self.worker, 13, ":memory:")
+        self.addAsyncCleanup(recaps.close)
+        channel = SimpleNamespace(guild=SimpleNamespace(id=13), send=AsyncMock())
+        view = PlayToday(Boredom(self.worker), 13, "crowns")
+        client = SimpleNamespace(
+            get_channel=lambda cid: channel if cid == 77 else None,
+            play_games={"crowns": view},
+        )
+        arcade = Arcade(Practice())
+        arcade.publish = lambda active: recaps.publish_result(client, active)
+        active = await arcade.open(123, "crowns")
+        active.request["player_id"] = "test"
+        await arcade.finish(active, 77)
+        self.assertFalse(recaps.tasks)
+        active.apply(solution(active.game))
+        active.request["replay"] = "past"
+        await arcade.finish(active, 77)
+        self.assertFalse(recaps.tasks)
+        del active.request["replay"]
+        await arcade.finish(active, 77)
+        await arcade.finish(active, 88)
+        await asyncio.gather(*recaps.tasks)
+        channel.send.assert_awaited_once()
+        self.assertTrue(
+            channel.send.await_args.args[0].startswith("<@123> solved **Queens**")
+        )
+        self.assertIs(channel.send.await_args.kwargs["view"], view)
+        self.assertEqual(
+            channel.send.await_args.kwargs["file"].filename, "daily-crowns.png"
+        )
+        allowed = channel.send.await_args.kwargs["allowed_mentions"].to_dict()
+        self.assertEqual(allowed, {"users": [123], "parse": []})
+        self.assertNotIn("<@", channel.send.await_args.kwargs["file"].description)
+        channel.guild.id = 14
+        await recaps.send_result(client, active)
+        channel.send.assert_awaited_once()
+        channel.guild.id = 13
+        channel.send.side_effect = [
+            discord.Forbidden(SimpleNamespace(status=403, reason="No files"), "Denied"),
+            None,
+        ]
+        await recaps.send_result(client, active)
+        self.assertNotIn("file", channel.send.await_args.kwargs)
+        self.assertEqual(
+            channel.send.await_args.kwargs["allowed_mentions"].to_dict(), allowed
+        )
+        self.assertTrue(channel.send.await_args.args[0].startswith("<@123> "))
+        self.assertIs(channel.send.await_args.kwargs["view"], view)
 
     def test_comparison(self):
         data = {
@@ -612,6 +858,132 @@ class Games(unittest.IsolatedAsyncioTestCase):
         self.assertIn("00:01.500", result)
         with self.assertRaises(Unavailable):
             comparison(data, ["amber-ab12", "unknown"])
+
+    async def test_prewarm_write_behind_start_inline_auth_and_results(self):
+        worker = Practice()
+        calls = []
+        orig_post = worker.post
+
+        async def traced(path, data):
+            calls.append(path)
+            if path == "attempts/finish":
+                await orig_post(path, data)
+                return {
+                    "alias": "Practice",
+                    "day": data["day"],
+                    "attempts": dict(worker.attempts),
+                    "boards": {
+                        k: {
+                            "top": (
+                                [
+                                    {
+                                        "rank": 1,
+                                        "alias": "Practice",
+                                        "solved": 1,
+                                        "elapsed_ms": data["elapsed_ms"],
+                                        "guesses": None,
+                                    }
+                                ]
+                                if k == data["game"]
+                                else []
+                            ),
+                            "me": None,
+                        }
+                        for k in ("overall", *DAILY)
+                    },
+                }
+            return await orig_post(path, data)
+
+        worker.post = traced
+        arcade = Arcade(worker)
+        service = Activity(arcade, 111, 13, "secret", "bot")
+        service.remember(123, "i-fast", 77, "crowns", ranked=True)
+        service.prewarm(123, "ada", "crowns")
+        await arcade.close()
+        self.assertEqual(calls, ["session"])
+
+        service.discord = AsyncMock(
+            side_effect=[
+                {"access_token": "tok"},
+                {"id": "123", "username": "ada"},
+            ]
+        )
+        app = service.application()
+        async with TestClient(TestServer(app)) as client:
+            # GET / returns gzipped HTML with embedded today availability and hashed immutable assets.
+            home_res = await client.get("/", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(home_res.status, 200)
+            self.assertEqual(home_res.headers.get("Content-Encoding"), "gzip")
+            self.assertIn("ETag", home_res.headers)
+            html = await home_res.text()
+            self.assertIn('id="today"', html)
+            self.assertNotIn("Connecting…", html)
+            not_mod = await client.get(
+                "/", headers={"If-None-Match": home_res.headers["ETag"]}
+            )
+            self.assertEqual(not_mod.status, 304)
+
+            import re as _re
+
+            asset_match = _re.search(r'src="\./(app\.[0-9a-f]+\.js)"', html)
+            self.assertIsNotNone(asset_match)
+            js_res = await client.get(
+                "/" + asset_match.group(1), headers={"Accept-Encoding": "gzip"}
+            )
+            self.assertEqual(js_res.status, 200)
+            self.assertIn("immutable", js_res.headers.get("Cache-Control", ""))
+            self.assertEqual(js_res.headers.get("Content-Encoding"), "gzip")
+
+            # Single-round-trip /api/auth returns prewarmed scores AND opens the puzzle inline.
+            auth_res = await client.post(
+                "/api/auth",
+                json={"code": "mock", "instance": "i-fast", "open": True},
+                headers={"Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(auth_res.status, 200)
+            auth = await auth_res.json()
+            self.assertEqual(auth["game"], "crowns")
+            self.assertTrue(auth["ranked"])
+            self.assertIn("scores", auth)
+            self.assertEqual(auth["state"]["kind"], "crowns")
+            # No extra Worker session call was made during /api/auth or inline open.
+            self.assertEqual(calls.count("session"), 1)
+
+            # Finishing returns server results inline without an extra /api/results round trip.
+            active = arcade.rounds[123, "crowns"]
+            move_res = await client.post(
+                "/api/move",
+                json={
+                    "game": "crowns",
+                    "day": auth["state"]["day"],
+                    "revision": auth["state"]["revision"],
+                    "move": solution(active.game),
+                },
+                headers={
+                    "Authorization": "Bearer " + auth["ticket"],
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            self.assertEqual(move_res.status, 200)
+            finished = await move_res.json()
+            self.assertEqual(finished["outcome"], "won")
+            self.assertTrue(finished["saved"])
+            self.assertEqual(finished["results"]["rows"][0]["alias"], "Practice")
+            self.assertEqual(calls, ["session", "attempts/start", "attempts/finish"])
+
+            # /api/calendar is served gzipped.
+            cal_res = await client.post(
+                "/api/calendar",
+                json={},
+                headers={
+                    "Authorization": "Bearer " + auth["ticket"],
+                    "Accept-Encoding": "gzip",
+                },
+            )
+            self.assertEqual(cal_res.status, 200)
+            self.assertEqual(cal_res.headers.get("Content-Encoding"), "gzip")
+            self.assertIn("dates", await cal_res.json())
+        await arcade.close()
 
 
 if __name__ == "__main__":

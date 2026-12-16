@@ -2,9 +2,16 @@ export const names = {
   overall: "Overall", binary: "Binairo+", crowns: "Crowns", circuit: "Circuit",
   patches: "Patchwork", sudoku: "Mini Sudoku", fusion: "Fusion", five: "Five",
 };
+export const activityGames = ["trails", "ladder", "link"] as const;
 export type Category = keyof typeof names;
+type BoardKey = Category | typeof activityGames[number];
 type Game = Exclude<Category, "overall">;
 export const hour = 3_600_000;
+
+const pacific = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Los_Angeles" });
+export function discordDay(now: number) {
+  return pacific.format(now);
+}
 
 export type Row = {
   rank: number;
@@ -14,7 +21,7 @@ export type Row = {
   guesses: number | null;
 };
 type Board = { top: Row[]; me: Row | null };
-type Ranked = Row & { category: Category; mine: number };
+type Ranked = Row & { category: BoardKey; mine: number };
 type Attempt = {
   game: Game;
   status: "started" | "won" | "lost" | "abandoned";
@@ -32,7 +39,7 @@ function rankings(db: D1Database, day: string, player: string | null, scope = "s
   return db.prepare(`
     WITH wins AS (
       SELECT game, player_id, elapsed_ms, guesses FROM attempts JOIN players ON players.id = player_id
-      WHERE day = ?1 AND status = 'won' AND scope = ?3
+      WHERE day = ?1 AND status = 'won' AND scope = ?3 AND (?3 = 'ssh' OR game != 'five')
     ), scores(category, player_id, solved, elapsed_ms, guesses) AS (
       SELECT game, player_id, 1, elapsed_ms, guesses FROM wins
       UNION ALL
@@ -52,9 +59,9 @@ function rankings(db: D1Database, day: string, player: string | null, scope = "s
   `).bind(day, player, scope);
 }
 
-function boards(rows: Ranked[]) {
-  const result = {} as Record<Category, Board>;
-  for (const category of Object.keys(names) as Category[]) {
+function boards(rows: Ranked[], discord = false) {
+  const result = {} as Record<BoardKey, Board>;
+  for (const category of [...Object.keys(names), ...(discord ? activityGames : [])] as BoardKey[]) {
     result[category] = { top: [], me: null };
   }
   for (const { category, mine, ...row } of rows) {
@@ -83,7 +90,7 @@ const stats = `
     SELECT MAX(day) AS last_day, COUNT(*) AS length FROM winning_days GROUP BY run
   )
   SELECT COALESCE(SUM(played), 0) AS played, COALESCE(SUM(wins), 0) AS won,
-         COUNT(*) FILTER (WHERE wins = 7) AS sweeps,
+         COUNT(*) FILTER (WHERE wins = ?4) AS sweeps,
          COALESCE((SELECT MAX(length) FROM streaks), 0) AS longest_streak,
          COALESCE((SELECT MAX(length) FROM streaks WHERE last_day >= date(?2, '-1 day')), 0) AS streak
   FROM days
@@ -97,10 +104,10 @@ export async function snapshot(db: D1Database, player: string, day: string, now:
       SELECT game, elapsed_ms, guesses,
              CASE WHEN status = 'started' AND started_at <= ?3 THEN 'abandoned'
                   ELSE status END AS status
-      FROM attempts WHERE player_id = ?1 AND day = ?2
-    `).bind(player, day, cutoff),
+      FROM attempts WHERE player_id = ?1 AND day = ?2 AND (?4 = 'ssh' OR game != 'five')
+    `).bind(player, day, cutoff, scope),
     rankings(db, day, player, scope),
-    db.prepare(stats).bind(player, day, cutoff),
+    db.prepare(stats).bind(player, day, cutoff, scope === "ssh" ? 7 : 9),
     db.prepare(`
       SELECT game, MIN(elapsed_ms) AS best_ms, ROUND(AVG(elapsed_ms)) AS avg_ms
       FROM attempts WHERE player_id = ? AND day <= ? AND status = 'won' AND elapsed_ms IS NOT NULL GROUP BY game
@@ -112,14 +119,14 @@ export async function snapshot(db: D1Database, player: string, day: string, now:
   for (const { game, ...result } of times.results as Times[]) games[game] = result;
   return {
     alias: (identity.results[0] as { alias: string }).alias,
-    day, as_of_ms: now, attempts, boards: boards(scores.results as Ranked[]),
+    day, as_of_ms: now, attempts, boards: boards(scores.results as Ranked[], scope !== "ssh"),
     stats: { ...totals.results[0] as Totals, games },
   };
 }
 
-// Bot-only. Select the last completed UTC day on the server, never from the client.
+// Bot-only. Select the last completed Pacific day on the server, never from the client.
 export async function recap(db: D1Database, scope: string, now: number) {
-  const day = new Date(now - 24 * hour).toISOString().slice(0, 10);
+  const day = new Date(Date.parse(discordDay(now)) - 24 * hour).toISOString().slice(0, 10);
   const [rows, streak] = await db.batch([
     db.prepare(`
       SELECT player_id, username, game, elapsed_ms, guesses,

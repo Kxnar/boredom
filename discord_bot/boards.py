@@ -3,13 +3,14 @@
 import re
 from datetime import timedelta
 
-from boredom import wordle
-from boredom.games import GAMES, Game
+from boredom import archive
 from boredom.puzzles import feedback, patch_label, square
-from boredom.remix import WORDS
+from boredom.remix import WORDS, open_game
 from boredom.settings import PUBLIC
 
-TITLES = {kind: GAMES[kind][0] for kind in PUBLIC}
+DAILY = archive.TITLES
+TITLES = {kind: DAILY[kind] for kind in PUBLIC if kind in DAILY}
+DISPLAY = DAILY | {"five": "Wordle"}
 TILES = "⬛🟨🟩"
 HELP = {
     **WORDS,
@@ -67,6 +68,8 @@ def moves(game, text):
                 if not re.fullmatch("[A-H][1-8]", token):
                     raise ValueError
                 game.cell(cell(token))
+                if game.stroke and not game.path:
+                    break
             elif kind in ("binary", "sudoku", "crowns"):
                 match = re.fullmatch(r"([A-P](?:1[0-6]|[1-9]))(?:=([0-6X]))?", token)
                 if not match:
@@ -182,26 +185,17 @@ def grid(g):
     return "```\n" + "\n".join(lines) + "\n```"
 
 
-def yesterday(kind, now, daily_seed):
-    # Yesterday's SSH sessions may still be in progress for one hour.
-    if now.hour < 1:
-        return "Yesterday's solutions unlock at 01:00 UTC after the last ranked sessions close."
-    day = (now.date() - timedelta(days=1)).isoformat()
-    seed = daily_seed(day)
-    if kind == "five":
-        try:
-            g = wordle.daily(day, seed)
-        except ValueError:
-            return "The historical answer is unavailable. Refresh the puzzle archive."
-    else:
-        g = Game(kind, seed)
+def yesterday(kind, today):
+    day = (today - timedelta(days=1)).isoformat()
+    try:
+        g = open_game(day, kind)
+    except ValueError:
+        return "Yesterday's puzzle is unavailable."
 
     def coord(i):
         return square(i, g.n)
 
-    if kind == "five":
-        answer = f"||{g.answer}||"
-    elif kind == "fusion":
+    if kind == "fusion":
         answer = " → ".join(f"{coord(a)}:{coord(b)}" for a, b in g.solution)
     elif kind == "circuit":
         answer = " → ".join(map(coord, g.solution))
@@ -214,4 +208,4 @@ def yesterday(kind, now, daily_seed):
         else:
             g.board = list(g.solution)
         answer = grid(g)
-    return f"**{TITLES[kind]} · {day} UTC** · one solution\n{answer}"
+    return f"**{TITLES[kind]} · {day} PT** · one solution\n{answer}"

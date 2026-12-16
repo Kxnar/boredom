@@ -44,6 +44,7 @@ export function preferences(container, kind, title, onChange) {
     heading.textContent = name;
     container.append(heading);
     for (const [key, label, choices] of rows) {
+      if (key === "keyboard") continue;
       const row = document.createElement("label");
       row.textContent = label;
       const toggle = typeof choices[0] === "boolean";

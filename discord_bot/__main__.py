@@ -22,9 +22,8 @@ from .arcade import (
     Worker,
     comparison,
     rankings,
-    utcnow,
 )
-from .boards import TITLES, yesterday
+from .boards import DAILY, DISPLAY, TITLES, yesterday
 from .recap import Recaps
 
 log = logging.getLogger("discord.boredom")
@@ -35,6 +34,7 @@ GAMES = [commands.Choice(name=title, value=kind) for kind, title in TITLES.items
 SHORTCUTS = {
     **{kind: kind for kind in TITLES},
     **{name: kind for name, kind in ALIASES.items() if kind in TITLES},
+    "wordle": "five",
     "binairoplus": "binary",
     "binairo-plus": "binary",
     "mini-sudoku": "sudoku",
@@ -131,7 +131,7 @@ class Panel(discord.ui.View):
         self.stop()
         await interaction.response.defer()
         try:
-            await game.save(self.arcade.worker)
+            await self.arcade.finish(game, getattr(interaction, "channel_id", None))
         except Unavailable:
             pass  # The final board offers a retry using the original result.
         await interaction.edit_original_response(
@@ -146,9 +146,7 @@ async def show_archive(interaction, arcade, kind=None, month=None, half=None):
     arcade.leave_board(interaction.user.id)
     if kind is None:
         picker = discord.ui.View(timeout=900)
-        for key, title in (
-            TITLES | {k: v for k, v in archive.TITLES.items() if k not in TITLES}
-        ).items():
+        for key, title in (TITLES | {"five": "Wordle"}).items():
             button = discord.ui.Button(label=title, row=len(picker.children) // 3)
 
             async def pick(click, selected=key):
@@ -168,7 +166,8 @@ async def show_archive(interaction, arcade, kind=None, month=None, half=None):
         days = await asyncio.to_thread(wordle.dates)
     else:
         entries = await asyncio.to_thread(archive.calendar_days)
-        days = [day for day, games in entries.items() if kind in games]
+        today = archive.today().isoformat()
+        days = [day for day, games in entries.items() if day < today and kind in games]
     months = sorted({stamp[:7] for stamp in days})
     if not months:
         await interaction.response.send_message(
@@ -239,7 +238,7 @@ async def show_archive(interaction, arcade, kind=None, month=None, half=None):
             )
         )
     table = "\n".join(lines)
-    title = TITLES.get(kind) or archive.TITLES[kind]
+    title = DISPLAY[kind]
     content = (
         f"**{title} · {first:%B %Y}**\n```\n{table}\n```\nUnranked · Choose a date"
     )
@@ -304,11 +303,16 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         tree.add_command(self, guild=guild)
 
         async def shortcut(interaction: discord.Interaction):
-            await self.launch(interaction, SHORTCUTS.get(interaction.data["name"]))
+            await self.launch(interaction, shortcuts.get(interaction.data["name"]))
 
-        for name, kind in {"boredom": None, **SHORTCUTS}.items():
+        shortcuts = {"boredom": None, **SHORTCUTS}
+        if self.activity:
+            shortcuts.update(wend="trails", crossclimb="ladder", pinpoint="link")
+        for name, kind in shortcuts.items():
             title = (
-                f"Play today's {TITLES[kind]} in boredom"
+                "Choose a past Wordle puzzle"
+                if kind == "five"
+                else f"Play today's {DISPLAY[kind]} in boredom"
                 if kind
                 else "Open the boredom puzzle menu"
             )
@@ -317,7 +321,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                 guild=guild,
             )
 
-    async def launch(self, interaction, kind):
+    async def launch(self, interaction, kind, *, ranked=False):
         try:
             if self.activity:
                 # This must be the initial response. Don't wait on D1 or
@@ -339,10 +343,19 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
                         result.resource, "id", None
                     )
                     self.activity.remember(
-                        interaction.user.id, instance, interaction.channel_id, kind
+                        interaction.user.id, instance, interaction.channel_id, kind, ranked
+                    )
+                    self.activity.prewarm(
+                        interaction.user.id, getattr(interaction.user, "name", None), kind
                     )
                     return
-            if kind is None:
+            if kind == "five":
+                await show_archive(interaction, self.arcade, kind)
+            elif kind in DAILY and kind not in TITLES:
+                await interaction.response.send_message(
+                    "This game needs the Discord Activity.", ephemeral=True
+                )
+            elif kind is None:
                 await self.send_menu(interaction)
             else:
                 await self.play_chat(interaction, kind)
@@ -360,7 +373,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         if hasattr(interaction, "user"):
             self.arcade.leave_board(interaction.user.id)
         await interaction.response.send_message(
-            "**boredom** · Pick a daily puzzle\nOne ranked attempt per game. Timing starts on your first move. Five counts guesses only.",
+            "**boredom** · Pick a daily puzzle\nOne ranked attempt per game. Timing starts on your first move. Wordle is in the archive.",
             view=Menu(self),
             ephemeral=True,
         )
@@ -382,13 +395,13 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
     async def session(self, user):
         return await self.worker.post(
             "session",
-            self.worker.player(user.id, utcnow().date().isoformat(), user.name),
+            self.worker.player(user.id, archive.today().isoformat(), user.name),
         )
 
     @commands.command(
-        description="Start or resume a private daily puzzle. One ranked attempt per UTC day."
+        description="Start or resume a private daily puzzle. One ranked attempt per Pacific day."
     )
-    @commands.describe(game="Which of the seven daily puzzles to play")
+    @commands.describe(game="Which of the daily puzzles to play")
     @commands.choices(game=GAMES)
     async def play(self, interaction: discord.Interaction, game: commands.Choice[str]):
         await self.play_chat(interaction, game.value)
@@ -445,9 +458,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
             content=rankings(snap, game.value if game else "overall")
         )
 
-    @commands.command(
-        description="Compare today's wins and Five colours in this channel"
-    )
+    @commands.command(description="Compare today's wins in this channel")
     @commands.describe(
         friend="Their Discord username",
         player="Another Discord username (defaults to you)",
@@ -470,7 +481,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
         await interaction.edit_original_response(content=comparison(data, aliases))
 
     @commands.command(
-        description="Privately reveal yesterday's solution after 01:00 UTC"
+        description="Privately reveal yesterday's solution after midnight Pacific"
     )
     @commands.describe(game="Which solution to reveal")
     @commands.choices(game=GAMES)
@@ -479,41 +490,49 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
     ):
         await interaction.response.defer(ephemeral=True)
         answer = await asyncio.to_thread(
-            yesterday, game.value, utcnow(), self.worker.daily_seed
+            yesterday, game.value, archive.today()
         )
         await interaction.edit_original_response(content=answer)
 
 
 class PlayToday(discord.ui.View):
-    def __init__(self, group, guild_id):
+    def __init__(self, group, guild_id, kind=None):
         super().__init__(timeout=None)
         self.group = group
         self.guild_id = guild_id
+        self.kind = kind
+        if kind:
+            self.play.custom_id = f"boredom:play-today:{kind}"
 
     @discord.ui.button(
-        label="Play now",
+        label="Play now!",
         style=discord.ButtonStyle.primary,
         custom_id="boredom:play-today",
     )
     async def play(self, interaction, button):
         if interaction.guild_id != self.guild_id:
             return
+        await self.group.launch(interaction, self.kind, ranked=True)
         user = interaction.user
         interaction.client.recaps.remember(
             user.id, user.name, user.avatar.key if user.avatar else None
         )
-        await self.group.launch(interaction, None)
 
 
 class Client(discord.Client):
     async def setup_hook(self):
         self.web = aiohttp.ClientSession()
         group = Boredom(Worker(self.web, os.environ["DISCORD_GUILD_ID"]))
+        self.arcade = group.arcade
         guild = discord.Object(id=int(os.environ["DISCORD_GUILD_ID"]))
         tree = commands.CommandTree(self)
         self.recaps = Recaps(group.worker, guild.id)
+        group.arcade.publish = lambda active: self.recaps.publish_result(self, active)
         self.play_today = PlayToday(group, guild.id)
         self.add_view(self.play_today)
+        self.play_games = {kind: PlayToday(group, guild.id, kind) for kind in DAILY}
+        for view in self.play_games.values():
+            self.add_view(view)
         self.runner = None
         if secret := os.environ.get("DISCORD_CLIENT_SECRET"):
             group.activity = Activity(
@@ -524,6 +543,7 @@ class Client(discord.Client):
                 os.environ["DISCORD_BOT_TOKEN"],
                 self.recaps,
             )
+            group.activity.prewarm()
             self.runner = await group.activity.listen()
         group.register(tree, guild)
         await tree.sync(guild=guild)
@@ -540,6 +560,8 @@ class Client(discord.Client):
     async def close(self):
         if getattr(self, "runner", None):
             await self.runner.cleanup()
+        if hasattr(self, "arcade"):
+            await self.arcade.close()
         if hasattr(self, "recaps"):
             await self.recaps.close()
         if hasattr(self, "web"):

@@ -1,4 +1,4 @@
-import { hour, names, snapshot, recap } from "./scores";
+import { discordDay, hour, names, snapshot, recap, activityGames } from "./scores";
 import { leaderboard } from "./page";
 
 interface Env {
@@ -61,7 +61,7 @@ function validDay(day: string, now: number) {
 function validResult(game: string, status: unknown, elapsed: unknown, guesses: unknown, discord: boolean) {
   if (status === "abandoned") return elapsed === null && guesses === null;
   if (status !== "won" && status !== "lost") return false;
-  if (status === "lost" && (game !== "five" || guesses !== 6)) return false;
+  if (status === "lost" && !(discord && game === "link") && (game !== "five" || guesses !== 6)) return false;
   if (game === "five" && discord) {
     return elapsed === null && typeof guesses === "number" && Number.isInteger(guesses) && guesses >= 1 && guesses <= 6;
   }
@@ -96,7 +96,7 @@ async function api(request: Request, url: URL, env: Env) {
   }
   const discord = scope !== "ssh";
   const username = discord ? body?.username : null;
-  const cutoff = discord ? now - 24 * hour : now - hour;
+  const cutoff = discord ? Date.parse(discordDay(now)) : now - hour;
   if (path === "/v1/recap") {
     if (!discord) return json({ error: "A Discord server is required" }, 400);
     return json(await recap(env.DB, scope, now));
@@ -107,7 +107,7 @@ async function api(request: Request, url: URL, env: Env) {
         ![first, second].every(s => (discord ? /^[a-z0-9_.]{1,32}$/ : /^[a-z]+-[0-9a-f]{4,62}$/).test(s))) {
       return json({ error: "Two distinct aliases required" }, 400);
     }
-    const today = new Date(now).toISOString().slice(0, 10);
+    const today = discord ? discordDay(now) : new Date(now).toISOString().slice(0, 10);
     const { results } = await env.DB.prepare(`
       SELECT COALESCE(username, alias) AS alias, game, elapsed_ms, guesses, feedback
       FROM players JOIN attempts ON player_id = players.id
@@ -116,7 +116,7 @@ async function api(request: Request, url: URL, env: Env) {
     return json({ day: today, wins: results });
   }
   if (!body || typeof player !== "string" || !/^[a-f0-9]{64}$/.test(player) ||
-      typeof day !== "string" || !validDay(day, now)) {
+      typeof day !== "string" || (discord ? day !== discordDay(now) : !validDay(day, now))) {
     return json({ error: "Invalid session" }, 400);
   }
 
@@ -130,28 +130,28 @@ async function api(request: Request, url: URL, env: Env) {
     }
     return json({ ...await snapshot(db, player, day, now, scope), ssh_command: sshCommand(env) });
   }
-  if (typeof game !== "string" || game === "overall" || !Object.hasOwn(names, game) ||
+  if (typeof game !== "string" || game === "overall" ||
+      (!Object.hasOwn(names, game) && !(discord && activityGames.some(k => k === game))) ||
+      (discord && game === "five" && path === "/v1/attempts/start") ||
       version !== 1 || typeof id !== "string" ||
       !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) {
     return json({ error: "Invalid attempt" }, 400);
   }
 
-  if (!await db.prepare("SELECT 1 FROM players WHERE id = ? AND scope = ?").bind(player, scope).first()) {
-    return json({ error: "Attempt unavailable" }, 409);
-  }
   const key = [id, player, day, game, version];
   const match = "id = ? AND player_id = ? AND day = ? AND game = ? AND puzzle_version = ?";
+  const scoped = "EXISTS (SELECT 1 FROM players WHERE id = ? AND scope = ?)";
   if (path === "/v1/attempts/start") {
     // The unique constraints arbitrate races. Only an exact, still-active
     // reservation can be retried, even when an ID is reused for another game.
     const [, active] = await db.batch([
       db.prepare(`
         INSERT INTO attempts (id, player_id, day, game, puzzle_version, status, started_at)
-        SELECT ?, ?, ?, ?, ?, 'started', ? WHERE EXISTS (SELECT 1 FROM players WHERE id = ?)
+        SELECT ?, ?, ?, ?, ?, 'started', ? WHERE ${scoped}
         ON CONFLICT DO NOTHING
-      `).bind(...key, now, player),
-      db.prepare(`SELECT id FROM attempts WHERE ${match} AND status = 'started' AND started_at > ?`)
-        .bind(...key, cutoff),
+      `).bind(...key, now, player, scope),
+      db.prepare(`SELECT id FROM attempts WHERE ${match} AND status = 'started' AND started_at > ? AND ${scoped}`)
+        .bind(...key, cutoff, player, scope),
     ]);
     return active.results.length
       ? json({ attempt_id: id })
@@ -171,11 +171,11 @@ async function api(request: Request, url: URL, env: Env) {
   const [, saved] = await db.batch([
     db.prepare(`
       UPDATE attempts SET status = ?, elapsed_ms = ?, guesses = ?, feedback = ?, finished_at = ?
-      WHERE ${match} AND status = 'started' AND started_at > ?
-    `).bind(status, elapsed, guesses, feedback, now, ...key, cutoff),
+      WHERE ${match} AND status = 'started' AND started_at > ? AND ${scoped}
+    `).bind(status, elapsed, guesses, feedback, now, ...key, cutoff, player, scope),
     db.prepare(`
-      SELECT id FROM attempts WHERE ${match} AND status = ? AND elapsed_ms IS ? AND guesses IS ? AND feedback IS ?
-    `).bind(...key, status, elapsed, guesses, feedback),
+      SELECT id FROM attempts WHERE ${match} AND status = ? AND elapsed_ms IS ? AND guesses IS ? AND feedback IS ? AND ${scoped}
+    `).bind(...key, status, elapsed, guesses, feedback, player, scope),
   ]);
   if (!saved.results.length) return json({ error: "Attempt unavailable" }, 409);
   return json(await snapshot(db, player, day, now, scope));

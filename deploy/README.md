@@ -47,10 +47,9 @@ and `systemctl --user stop boredom-archive.service`. For a single update
 without a timer, run `python3 -m boredom.collect`.
 
 In Discord choose a game, then **Archive**, then a date. In chat,
-`/arcade archive` opens a game picker. Five uses the [Wordle answer history](https://github.com/eithan/wordlelist)
+`/arcade archive` opens a game picker. Wordle uses the [Wordle answer history](https://github.com/eithan/wordlelist)
 from June 2021 onward. Each date plays its recorded answer. On days when
-the word changed, Five uses the revised answer. The Discord daily selects
-a past record at least two weeks old and reveals its date after the round.
+the word changed, Wordle uses the revised answer. Wordle is archive-only in Discord.
 Run the archive collector before starting the bot. In SSH, press **a**, pick
 a date, then a game. Use arrow keys to
 move, brackets to change months, braces to jump a year and Enter to
@@ -59,10 +58,14 @@ select. Esc goes back. Replays are unranked and restart when reopened.
 The archive stores solution data from AWA Games for each numbered
 LinkedIn puzzle, starting with each game's first release. The arcade
 creates its own clues and layouts from the answers. Crossclimb uses
-jumbled rungs, Pinpoint hides a phrase and Sumbreak uses Fusion tiles.
-No original boards, illustrations or clue text are stored. New dates
-unlock at midnight Pacific time the following day. The ranked daily games
-still use their own UTC schedule.
+clues and row swaps, Pinpoint hides a phrase and Sumbreak uses Sumbreak tiles.
+User-supplied boards are playable on their Pacific date and stay in the
+archive. For 15 December 2026 these include Tango, Wend and an adapted
+Crossclimb with one supplied clue. The collector checks new answers
+against a second source. Discord ranks the supplied or confirmed puzzle
+for each Pacific date. Missing games stay pending. At midnight Pacific,
+the same puzzle becomes an unranked replay. SSH generates its own daily
+puzzles using UTC seeds and offers past puzzles separately.
 
 The timer checks hourly, including after missed runs. It fetches only
 missing entries. A source outage or format change can leave gaps. Check
@@ -101,20 +104,21 @@ starts with fresh identities and scores unless you explicitly migrate both.
 | Command | Result |
 | --- | --- |
 | `/boredom` | Open the menu. Tap a puzzle to start or resume it. |
-| `/tango`, `/binairo`, `/binairoplus`, `/binairo-plus`, `/binary` | Binairo+ |
-| `/queens`, `/crowns` | Crowns |
-| `/zip`, `/circuit` | Circuit |
-| `/patches`, `/patchwork` | Patchwork |
+| `/tango`, `/binairo`, `/binairoplus`, `/binairo-plus`, `/binary` | Tango |
+| `/queens`, `/crowns` | Queens |
+| `/zip`, `/circuit` | Zip |
+| `/patches`, `/patchwork` | Patches |
 | `/sudoku`, `/minisudoku`, `/mini-sudoku` | Mini Sudoku |
-| `/fusion`, `/sumbreak`, `/sum-break` | Fusion |
-| `/five`, `/wordle` | Five. Choose the boredom app if another app also offers `/wordle`. |
+| `/fusion`, `/sumbreak`, `/sum-break` | Sumbreak |
+| `/wend`, `/crossclimb`, `/pinpoint` | Activity-only daily puzzles. |
+| `/wordle` | Open the Wordle archive. Choose the boredom app if another app also offers `/wordle`. |
 | `/arcade archive` | Pick a past date and play an unranked remix in chat. |
 | `/arcade menu` | Open the private game picker in chat without launching the Activity. |
 | `/arcade play` | Use the private chat controls even when Activities are enabled. |
 | `/arcade ssh` | Show your Discord username and the SSH command when hosted. |
 | `/arcade ranks` | Post today's top ten, optionally for a single game. |
 | `/arcade compare friend:example` | Compare today's wins. Use Discord usernames from this server. Supply `player` to compare two friends. |
-| `/arcade answers` | Privately show yesterday's solution after 01:00 UTC, when the last SSH session has expired. |
+| `/arcade answers` | Privately show yesterday's solution after midnight Pacific. |
 
 Discord reserves a [command with subcommands](https://docs.discord.com/developers/interactions/application-commands#subcommands-and-subcommand-groups).
 The old utilities moved to `/arcade` so `/boredom` works by itself.
@@ -122,13 +126,13 @@ The old utilities moved to `/arcade` so `/boredom` works by itself.
 Discord rankings and comparisons are private to the configured server.
 The bot uses verified Discord usernames, and the Worker stores them with
 server-specific player IDs. Only SSH aliases appear on the public board.
-Apply migration 0003 before deploying the new Worker and bot together.
+Apply migrations through 0004 before deploying the new Worker and bot together.
 Older records have no server ID and stay off Discord leaderboards.
 
-Discord attempts reset at midnight UTC. The clock starts on the first move.
+Discord attempts reset at midnight Pacific. The clock starts on the first move.
 Leaving the board, switching away, and opening settings or help pause it.
-It also pauses after 60 seconds of inactivity. Five counts guesses only.
-Only a successful Five attempt saves the colour pattern. Reopen a game if
+It also pauses after 60 seconds of inactivity. Wordle counts guesses only.
+Only a successful Wordle attempt saves the colour pattern. Reopen a game if
 its chat buttons expire after 15 minutes.
 Restarting the bot loses unfinished boards, but saved scores remain.
 Run just one copy of the bot per application. Keep the seed secret, game
@@ -136,7 +140,10 @@ archive and generator stable across the answer window.
 
 ### Daily Discord results
 
-The first successful Boredom command each UTC day posts yesterday’s
+Each completed ranked daily posts a result card in the channel where it
+was finished. The message tags only the player who finished. Archive results stay private.
+
+The first successful Boredom command each Pacific day posts yesterday’s
 server recap in that channel. Days without wins are skipped. The bot
 mentions each solver at most once, within Discord’s message limits.
 The streak counts consecutive days with at least one server win.

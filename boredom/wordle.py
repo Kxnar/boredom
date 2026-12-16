@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+import threading
 from datetime import date, datetime, timedelta
 
 from . import archive
@@ -9,6 +10,9 @@ from .games import Game
 
 FIRST = date(2021, 6, 19)
 SOURCE = "https://raw.githubusercontent.com/eithan/wordlelist/main/answers.txt"
+_DATES_LOCK = threading.Lock()
+_DATES_KEY = None
+_DATES_CACHE = ()
 
 
 def parse(text, through):
@@ -56,13 +60,23 @@ def update(db, through):
 
 
 def dates():
-    return [
+    global _DATES_KEY, _DATES_CACHE
+    today = archive.today().isoformat()
+    key = (archive.db_version(), today)
+    with _DATES_LOCK:
+        if _DATES_KEY == key:
+            return list(_DATES_CACHE)
+    result = [
         day
         for (day,) in archive.read(
             "SELECT day FROM wordle WHERE day < ? ORDER BY day",
-            (archive.today().isoformat(),),
+            (today,),
         )
     ]
+    with _DATES_LOCK:
+        _DATES_KEY = key
+        _DATES_CACHE = tuple(result)
+    return result
 
 
 def daily_date(day, seed):

@@ -7,7 +7,7 @@ from aiohttp import web
 
 from .activity import Activity, Session
 from .arcade import Arcade
-from .boards import TITLES
+from .boards import DAILY
 
 
 class Practice:
@@ -27,7 +27,7 @@ class Practice:
                 "alias": "Practice",
                 "day": data["day"],
                 "attempts": self.attempts,
-                "boards": {k: {"top": [], "me": None} for k in ("overall", *TITLES)},
+                "boards": {k: {"top": [], "me": None} for k in ("overall", *DAILY)},
             }
         if path == "attempts/start":
             self.attempts[data["game"]] = {"status": "started"}

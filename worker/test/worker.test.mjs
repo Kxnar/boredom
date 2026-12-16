@@ -308,35 +308,50 @@ test("public page respects configured SSH host and does not cache past midnight"
   assert.match(html, /aria-current="page">Binairo\+/);
 });
 
-test("Discord scores stay in their guild, Five ties by guesses, SSH never sees names", async t => {
-  const { post, get } = await setup(t);
+test("Discord resets at Pacific midnight while SSH uses UTC", async t => {
+  for (const [stamp, pt] of [["2026-01-01T07:59Z", "2025-12-31"], ["2026-01-01T08:00Z", day],
+    ["2026-07-01T06:59Z", "2026-06-30"], ["2026-07-01T07:00Z", "2026-07-01"]]) {
+    const { post } = await setup(t, { now: Date.parse(stamp) });
+    const scope = "discord:" + "1".repeat(64);
+    await post("session", { ...other, day: stamp.slice(0,10) });
+    await post("session", { ...session, scope, username: "alice", day: pt });
+    await post("session", { ...session, scope, username: "alice", day: "2026-01-03" }, 400);
+    assert.equal((await post("compare", { scope, first: "alice", second: "bob" })).day, pt);
+    assert.equal((await post("recap", {scope})).day, new Date(Date.parse(pt)-24*hour).toISOString().slice(0,10));
+  }
+});
+
+test("Activity dailies are server-only, Wordle is archive-only, and SSH never sees names", async t => {
+  const { post, get } = await setup(t, { now: midnight + 12 * hour });
   const scope = "discord:" + "1".repeat(64);
   const discord = { ...session, scope, username: "alice" };
   const otherGuild = { ...other, username: "bob", scope: "discord:" + "2".repeat(64) };
-  for (const [i, guesses] of [4, 2, 2].entries()) {
-    const user = { ...discord, player_id: ["a", "c", "d"][i].repeat(64), username: ["alice", "dee", "eve"][i] };
-    assert.equal((await post("session", user)).alias, user.username);
-    const attempt = { ...start("five"), ...user };
+  const ssh = { ...session, player_id: "f".repeat(64) };
+  await post("session", ssh);
+  await post("session", discord);
+  await post("attempts/start", { ...start("five"), ...discord }, 400);
+  for (const game of ["trails","ladder","link"]) {
+    await post("attempts/start", { ...start(game), ...ssh }, 400);
+    const attempt = { ...start(game), ...discord };
     await post("attempts/start", attempt);
-    await post("attempts/finish", { ...attempt, ...win, guesses }, 400);
-    await post("attempts/finish", { ...attempt, ...win, guesses, elapsed_ms: null });
+    await post("attempts/finish", { ...attempt, ...win });
   }
   const snap = await post("session", { ...discord, username: "renamed" });
-  assert.deepEqual(snap.boards.five.top.map(r => [r.rank, r.alias, r.guesses, r.elapsed_ms]),
-    [[1, "dee", 2, null], [1, "eve", 2, null], [3, "renamed", 4, null]]);
-  assert.equal(snap.boards.overall.me.elapsed_ms, null);
+  assert.equal(snap.boards.overall.me.solved, 3);
+  assert.equal(snap.boards.ladder.me.alias, "renamed");
   assert.deepEqual((await post("session", otherGuild)).boards.overall.top, []);
   await post("session", { ...discord, scope: otherGuild.scope }, 403);
   await post("session", session, 403);
   const pair = { first: "renamed", second: "dee" };
-  assert.equal((await post("compare", { ...pair, scope })).wins.length, 2);
+  assert.equal((await post("compare", { ...pair, scope })).wins.length, 3);
   assert.equal((await post("compare", { ...pair, scope: otherGuild.scope })).wins.length, 0);
-  assert.deepEqual((await post("session", { ...session, player_id: "f".repeat(64) })).boards.five.top, []);
-  for (const page of ["/", "/?game=five"]) assert.doesNotMatch(await (await get(page)).text(), /renamed|dee<|eve</);
+  assert.deepEqual((await post("session", ssh)).boards.overall.top, []);
+  assert.doesNotMatch(await (await get("/")).text(), /renamed/);
+  assert.equal((await get("/?game=trails")).status,404);
 });
 
 test("recap is yesterday only, isolated by server, with shared ranks and an unbroken group streak", async t => {
-  const { db, post } = await setup(t);
+  const { db, post } = await setup(t, { now: midnight + 12 * hour });
   const scope = "discord:" + "1".repeat(64);
   const users = ["alice", "bob", "elsewhere"].map((username, i) =>
     ({ day, username, player_id: String(i).repeat(64), scope: i === 2 ? "discord:"+"2".repeat(64) : scope }));

@@ -1,6 +1,8 @@
 """Loopback HTTP origin for the Discord Activity, sharing the bot's live rounds."""
 
 import asyncio
+import gzip
+import hashlib
 import json as jsonlib
 import re
 import secrets
@@ -16,14 +18,16 @@ from boredom.hints import suggest
 from boredom.puzzles import feedback
 from boredom.remix import WORDS
 
-from .arcade import Unavailable, utcnow
-from .boards import TITLES
+from .arcade import Unavailable
+from .boards import DAILY, DISPLAY
 
 ROOT = Path(__file__).resolve().parent.parent / "activity"
 DISCORD = "https://discord.com/api/v10"
+_REAL_CALENDAR_DAYS = archive.calendar_days
+_REAL_WORDLE_DATES = wordle.dates
 
 
-def board(active):
+def board(active, *, resume=False):
     """Only disclose information visible to this player at this point in play."""
     g = active.game
     data = {
@@ -41,11 +45,25 @@ def board(active):
         "elapsed": None if g.kind == "five" else active.active_ms(),
         "running": active.last_move is not None,
     }
+    if active.replay and g.kind != "five":
+        supplied = g.kind in archive.BOARDS.get(g.day, {})
+        data["edition"] = ("Adapted clues" if g.kind == "ladder" else "Supplied board") if supplied else "Remix"
     if g.kind in WORDS:
         data["prompt"] = g.prompt()
         if g.kind == "ladder":
-            data["initials"] = [w[0] for w in g.targets]
-            data["solved"] = [w in g.guesses for w in g.targets]
+            ids = [g.row_id(i) for i in range(g.n)]
+            data.update(
+                stage=g.stage,
+                reorder=g.stage == "sort",
+                selected=g.pos,
+                prompt=g.prompt()[:g.n],
+                clue=g.ladder_clue() if not g.done else "",
+                solved=[idx in g.solved for idx in ids],
+                initials=[
+                    g.rungs[idx][0][0] if idx in g.active_rows() else ""
+                    for idx in ids
+                ],
+            )
         return data
     if g.kind == "five":
         if hasattr(g, "record_number") and (active.replay or g.done):
@@ -53,6 +71,9 @@ def board(active):
         data["guesses"] = [[word, feedback(g.answer, word)] for word in g.guesses]
         return data
     data["cells"] = g.board
+    if resume and g.kind == "fusion":
+        # Only prior positions the player has already seen, never the solution.
+        data["history"] = [entry["board"] for entry in g.history]
     if g.kind in ("binary", "sudoku", "crowns"):
         data.update(
             errors=list(g.errors()),
@@ -92,10 +113,19 @@ class Session:
     confirmed: bool = False
     username: str | None = None
     avatar: str | None = None
+    channel: int | None = None
 
 
-def json(data, status=200):
-    return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
+def json(data, status=200, *, accept_gzip=False):
+    body = jsonlib.dumps(data, separators=(",", ":")).encode("utf-8")
+    headers = {"Cache-Control": "no-store"}
+    if accept_gzip and len(body) > 256:
+        body = gzip.compress(body, compresslevel=6)
+        headers["Content-Encoding"] = "gzip"
+        headers["Vary"] = "Accept-Encoding"
+    return web.Response(
+        body=body, status=status, content_type="application/json", headers=headers
+    )
 
 
 class Activity:
@@ -108,12 +138,122 @@ class Activity:
         self.bot_token = token
         self.pending = {}
         self.sessions = {}
+        self._calendar_cache = None
 
-    def remember(self, uid, instance, channel, kind):
+    def prewarm(self, uid=None, username=None, kind=None):
+        self.arcade.prewarm(uid, username, kind)
+        today = archive.today().isoformat()
+        key = (today, archive.db_version())
+        if (
+            self._calendar_cache is None or self._calendar_cache[0] != key
+        ) and archive.calendar_days is _REAL_CALENDAR_DAYS and wordle.dates is _REAL_WORDLE_DATES:
+            self.arcade._track(asyncio.to_thread(self._build_calendar, today, key))
+
+    def _build_calendar(self, today, key=None):
+        dates = archive.calendar_days()
+        dates.pop(today, None)
+        for day in wordle.dates():
+            dates.setdefault(day, []).append("five")
+        payload = {
+            "dates": dict(sorted(dates.items())),
+            "games": DISPLAY,
+            "rules": {
+                **WORDS,
+                "trails": "Trace words by tapping or dragging between neighbouring letters. Skip gaps. Undo to trim.",
+            },
+        }
+        raw = jsonlib.dumps(payload, separators=(",", ":")).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=6)
+        if key is not None:
+            self._calendar_cache = (key, raw, gz)
+        return raw, gz
+
+    async def _calendar_response(self, *, accept_gzip=False):
+        today = archive.today().isoformat()
+        use_cache = (
+            archive.calendar_days is _REAL_CALENDAR_DAYS
+            and wordle.dates is _REAL_WORDLE_DATES
+        )
+        if use_cache:
+            key = (today, archive.db_version())
+            cached = self._calendar_cache
+            if cached and cached[0] == key:
+                raw, gz = cached[1], cached[2]
+            else:
+                raw, gz = await asyncio.to_thread(self._build_calendar, today, key)
+        else:
+            raw, gz = await asyncio.to_thread(self._build_calendar, today, None)
+        headers = {"Cache-Control": "no-store"}
+        if accept_gzip:
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+            return web.Response(
+                body=gz, content_type="application/json", headers=headers
+            )
+        return web.Response(body=raw, content_type="application/json", headers=headers)
+
+    def _results_data(self, snap, kind):
+        scores = snap["boards"][kind]
+        rows = list(scores["top"][:10])
+        if scores["me"] and scores["me"] not in rows:
+            rows.append(scores["me"])
+        names = {row["alias"] for row in rows}
+        return {
+            "rows": rows,
+            "alias": snap["alias"],
+            "photos": self.recaps.portraits(names) if self.recaps else {},
+        }
+
+    async def _scores_data(self, uid, username=None):
+        pacific = archive.today().isoformat()
+        snap = await self.arcade.session(uid, pacific, username)
+        attempts = {}
+        for key, result in snap["attempts"].items():
+            active = self.arcade.rounds.get((uid, key))
+            attempts[key] = {
+                "status": result["status"],
+                "elapsed_ms": result.get("elapsed_ms"),
+                "guesses": result.get("guesses"),
+                "resumable": bool(active and self.arcade.current(active)),
+            }
+        return {
+            "day": snap["day"],
+            "alias": snap["alias"],
+            "attempts": attempts,
+            "pacific": pacific,
+            "supplied": list(archive.BOARDS.get(pacific, {})),
+            "confirmed": await asyncio.to_thread(archive.confirmed, pacific),
+        }
+
+    async def _attach_launch_data(self, response, session, kind, ranked, data):
+        scores = None
+        try:
+            scores = await self._scores_data(session.uid, session.username)
+            response["scores"] = scores
+        except Unavailable:
+            return
+        if not (data and data.get("open") and kind in DAILY):
+            return
+        attempt = scores["attempts"].get(kind)
+        available = kind in scores["supplied"] or kind in scores["confirmed"]
+        if not ranked and (
+            not available or (attempt and not attempt.get("resumable"))
+        ):
+            return
+        if ranked and attempt and not attempt.get("resumable"):
+            return
+        try:
+            active = await self.arcade.open(session.uid, kind, session.username)
+        except Unavailable:
+            return
+        response["state"] = board(active, resume=True)
+        response["scores"] = await self._scores_data(session.uid, session.username)
+
+    def remember(self, uid, instance, channel, kind, ranked=False):
         # LAUNCH_ACTIVITY has no custom payload. The callback identifies the
         # instance, and each participant may have requested a different game.
         self.expire()
-        self.pending[uid] = (time.monotonic() + 120, instance, str(channel), kind)
+        self.pending[uid] = (time.monotonic() + 120, instance, str(channel), kind, ranked)
 
     def expire(self):
         now = time.monotonic()
@@ -133,7 +273,7 @@ class Activity:
                 raise web.HTTPUnauthorized()
             return await response.json()
 
-    async def login(self, data):
+    async def login(self, data, *, accept_gzip=False):
         instance, code = data.get("instance"), data.get("code")
         if (
             not isinstance(code, str)
@@ -167,20 +307,25 @@ class Activity:
         response = {"access_token": access, "ticket": ticket}
         pending = self.pending.get(uid)
         if pending and pending[1] == instance:
-            self.confirm(session)
-            response["game"] = self.pending.pop(uid)[3]
-        return json(response)
+            self.confirm(session, pending[2])
+            kind, ranked = self.pending.pop(uid)[3:]
+            response["game"], response["ranked"] = kind, ranked
+            await self._attach_launch_data(response, session, kind, ranked, data)
+        else:
+            self.prewarm(uid, session.username)
+        return json(response, accept_gzip=accept_gzip)
 
-    def confirm(self, session):
+    def confirm(self, session, channel):
+        session.channel = int(channel) if channel and str(channel).isdigit() else None
         session.confirmed = True
         if self.recaps:
             self.recaps.remember(session.uid, session.username, session.avatar)
 
-    async def launch(self, session):
+    async def launch(self, session, data=None, *, accept_gzip=False):
         pending = self.pending.get(session.uid)
         if pending and pending[1] == session.instance:
             # A signed-in Discord user and the bot's launch receipt agree.
-            self.confirm(session)
+            self.confirm(session, pending[2])
         elif not session.confirmed:
             # Activity launcher, invited friend, refresh or missing receipt.
             info = await self.discord(
@@ -194,17 +339,39 @@ class Activity:
                 or info.get("instance_id") != session.instance
             ):
                 raise web.HTTPForbidden()
-            self.confirm(session)
+            self.confirm(session, location.get("channel_id"))
             if pending and (pending[1] or pending[2] != location.get("channel_id")):
                 pending = None
         else:
-            return json({})
+            response = {}
+            if data and data.get("scores"):
+                try:
+                    response["scores"] = await self._scores_data(
+                        session.uid, session.username
+                    )
+                except Unavailable:
+                    pass
+            return json(response, accept_gzip=accept_gzip)
         if pending and self.pending.get(session.uid) is pending:
             del self.pending[session.uid]
-            return json({"game": pending[3]})
-        return json({"game": None})
+            response = {"game": pending[3], "ranked": pending[4]}
+            if data and data.get("scores"):
+                await self._attach_launch_data(
+                    response, session, pending[3], pending[4], data
+                )
+            return json(response, accept_gzip=accept_gzip)
+        response = {"game": None}
+        if data and data.get("scores"):
+            try:
+                response["scores"] = await self._scores_data(
+                    session.uid, session.username
+                )
+            except Unavailable:
+                pass
+        return json(response, accept_gzip=accept_gzip)
 
     async def api(self, request):
+        accept_gzip = "gzip" in request.headers.get("Accept-Encoding", "")
         try:
             if request.content_type != "application/json":
                 raise web.HTTPBadRequest()
@@ -213,7 +380,7 @@ class Activity:
                 raise web.HTTPBadRequest()
             action = request.match_info["action"]
             if action == "auth":
-                return await self.login(data)
+                return await self.login(data, accept_gzip=accept_gzip)
             self.expire()
             scheme, _, credential = request.headers.get("Authorization", "").partition(
                 " "
@@ -221,11 +388,20 @@ class Activity:
             session = self.sessions.get(credential) if scheme == "Bearer" else None
             if not session:
                 raise web.HTTPUnauthorized()
+            if session.confirmed and self.app_id != "practice":
+                session.expires = time.monotonic() + 3600
             if action == "launch":
-                return await self.launch(session)
+                return await self.launch(session, data, accept_gzip=accept_gzip)
             if not session.confirmed:
                 raise web.HTTPForbidden()
-            return await self.play(session.uid, action, data, session.username)
+            return await self.play(
+                session.uid,
+                action,
+                data,
+                session.username,
+                session.channel,
+                accept_gzip=accept_gzip,
+            )
         except Unavailable as exc:
             return json({"error": str(exc)}, 409)
         except (aiohttp.ClientError, TimeoutError):
@@ -233,67 +409,35 @@ class Activity:
         except (ValueError, TypeError, KeyError):
             raise web.HTTPBadRequest() from None
 
-    async def play(self, uid, action, data, username=None):
-        if action in ("scores", "results"):
-            worker = self.arcade.worker
-            snap = await worker.post(
-                "session", worker.player(uid, utcnow().date().isoformat(), username)
-            )
-            if action == "results":
-                kind = data.get("game")
-                if not isinstance(kind, str) or kind not in TITLES:
-                    raise web.HTTPBadRequest()
-                if snap["attempts"].get(kind, {}).get("status") not in ("won", "lost"):
-                    raise web.HTTPForbidden()
-                scores = snap["boards"][kind]
-                rows = scores["top"][:10]
-                if scores["me"] and scores["me"] not in rows:
-                    rows.append(scores["me"])
-                names = {row["alias"] for row in rows}
-                return json(
-                    {
-                        "rows": rows,
-                        "alias": snap["alias"],
-                        "photos": self.recaps.portraits(names) if self.recaps else {},
-                    }
-                )
-            attempts = {}
-            for key, result in snap["attempts"].items():
-                active = self.arcade.rounds.get((uid, key))
-                attempts[key] = {
-                    "status": result["status"],
-                    "elapsed_ms": result.get("elapsed_ms"),
-                    "guesses": result.get("guesses"),
-                    "resumable": bool(active and self.arcade.current(active)),
-                }
+    async def play(
+        self, uid, action, data, username=None, channel=None, *, accept_gzip=False
+    ):
+        if action == "results":
+            kind = data.get("game")
+            if not isinstance(kind, str) or kind not in DAILY:
+                raise web.HTTPBadRequest()
+            pacific = archive.today().isoformat()
+            snap = await self.arcade.session(uid, pacific, username, fresh=True)
+            if snap["attempts"].get(kind, {}).get("status") not in ("won", "lost"):
+                raise web.HTTPForbidden()
+            return json(self._results_data(snap, kind), accept_gzip=accept_gzip)
+        if action == "scores":
             return json(
-                {
-                    "day": snap["day"],
-                    "alias": snap["alias"],
-                    "attempts": attempts,
-                }
+                await self._scores_data(uid, username), accept_gzip=accept_gzip
             )
         if action == "calendar":
-            dates = await asyncio.to_thread(archive.calendar_days)
-            for day in await asyncio.to_thread(wordle.dates):
-                dates.setdefault(day, []).append("five")
-            return json(
-                {
-                    "dates": dict(sorted(dates.items())),
-                    "games": archive.TITLES | {"five": "Five"},
-                    "rules": {
-                        **WORDS,
-                        "trails": "Trace words by tapping or dragging between neighbouring letters. Skip gaps. Undo to trim.",
-                    },
-                }
-            )
+            return await self._calendar_response(accept_gzip=accept_gzip)
         kind = data.get("game")
         if not isinstance(kind, str):
             raise web.HTTPBadRequest()
         if action == "replay":
-            return json(board(await self.arcade.replay(uid, kind, data.get("day"))))
-        if action == "open" and kind in TITLES:
-            return json(board(await self.arcade.open(uid, kind, username)))
+            replay = await self.arcade.replay(uid, kind, data.get("day"), username=username)
+            return json(board(replay), accept_gzip=accept_gzip)
+        if action == "open" and kind in DAILY:
+            return json(
+                board(await self.arcade.open(uid, kind, username), resume=True),
+                accept_gzip=accept_gzip,
+            )
         if action not in ("move", "pause", "begin", "hint"):
             raise web.HTTPBadRequest()
         if data.get("replay") is not None:
@@ -304,7 +448,7 @@ class Activity:
                 or active.game.kind != kind
             ):
                 raise Unavailable("Archive game expired. Choose a date again.")
-        elif kind in TITLES:
+        elif kind in DAILY:
             active = self.arcade.rounds.get((uid, kind))
         else:
             raise web.HTTPBadRequest()
@@ -313,14 +457,18 @@ class Activity:
         if active.revision != data.get("revision") or active.request["day"] != data.get(
             "day"
         ):
-            return json(board(active), 409)
+            return json(board(active, resume=True), 409, accept_gzip=accept_gzip)
         if action == "hint":
-            if (
-                not active.replay
-                or active.game.done
-                or kind in ("trails", "ladder", "link")
-            ):
+            game = active.game
+            if not active.replay or game.done or kind == "ladder":
                 raise web.HTTPBadRequest()
+            if kind == "trails":
+                found = game.found_words()
+                word = next(w for w in game.words if w not in found)
+                return json({"hint": f"Look for {len(word)} letters starting with {word[:2]}."})
+            if kind == "link":
+                letter = next(c for c in game.targets[0] if "A" <= c <= "Z" and c not in game.guesses)
+                return json({"hint": f"The category contains the letter {letter}."})
             return json(
                 {"hint": " ".join(await asyncio.to_thread(suggest, active.game))}
             )
@@ -340,20 +488,57 @@ class Activity:
             active.apply(text, options)
         if active.game.done:
             try:
-                await active.save(self.arcade.worker)
+                await self.arcade.finish(active, channel)
             except Unavailable:
                 pass  # Retrying reuses the frozen outcome and original attempt ID.
-        return json(board(active))
+        payload = board(active)
+        if (
+            active.game.done
+            and not active.replay
+            and active.saved
+            and active.finish_snapshot
+            and active.game.kind in DAILY
+        ):
+            payload["results"] = self._results_data(
+                active.finish_snapshot, active.game.kind
+            )
+        return json(payload, accept_gzip=accept_gzip)
 
     def application(self):
-        files = {
-            name: ROOT / "dist" / name for name in ("app.js", "style.css", "sdk.js")
-        }
-        if not all(path.is_file() for path in files.values()):
+        dist = ROOT / "dist"
+        required = {name: dist / name for name in ("app.js", "style.css")}
+        if not all(path.is_file() for path in required.values()):
             raise RuntimeError(
                 "Build the Activity first with npm ci and npm run build in activity/"
             )
-        html = (ROOT / "index.html").read_text().replace("__APP_ID__", self.app_id)
+        content_types = {
+            "js": "application/javascript; charset=utf-8",
+            "css": "text/css; charset=utf-8",
+        }
+        assets = {}
+        hashed_names = {}
+        for name, path in required.items():
+            raw = path.read_bytes()
+            gz_path = dist / (name + ".gz")
+            gz = (
+                gz_path.read_bytes()
+                if gz_path.is_file()
+                else gzip.compress(raw, compresslevel=9)
+            )
+            stem, ext = name.rsplit(".", 1)
+            digest = hashlib.sha256(raw).hexdigest()[:10]
+            hashed = f"{stem}.{digest}.{ext}"
+            hashed_names[name] = hashed
+            ctype = content_types[ext]
+            assets[hashed] = (raw, gz, ctype, "public, max-age=31536000, immutable")
+            assets[name] = (raw, gz, ctype, "no-cache")
+
+        html_template = (ROOT / "index.html").read_text().replace("__APP_ID__", self.app_id)
+        html_template = html_template.replace(
+            'href="./style.css"', f'href="./{hashed_names["style.css"]}"'
+        ).replace(
+            'src="./app.js"', f'src="./{hashed_names["app.js"]}"'
+        )
 
         # The terminal and Activity use the same play aids and defaults.
         fields = {
@@ -365,27 +550,61 @@ class Activity:
             ]
             for kind in settings.SIZES
         }
-        html = html.replace("__OPTIONS__", jsonlib.dumps(fields))
+        html_template = html_template.replace(
+            "__OPTIONS__", jsonlib.dumps(fields, separators=(",", ":"))
+        )
+        index_cache = {"key": None, "etag": None, "raw": None, "gz": None}
 
         async def index(request):
+            today = archive.today().isoformat()
+            key = (today, archive.db_version())
+            if index_cache["key"] != key:
+                today_info = {
+                    "day": today,
+                    "supplied": list(archive.BOARDS.get(today, {})),
+                    "confirmed": await asyncio.to_thread(archive.confirmed, today),
+                }
+                rendered = html_template.replace(
+                    "__TODAY__", jsonlib.dumps(today_info, separators=(",", ":"))
+                ).encode("utf-8")
+                index_cache["key"] = key
+                index_cache["etag"] = (
+                    '"' + hashlib.sha256(rendered).hexdigest()[:16] + '"'
+                )
+                index_cache["raw"] = rendered
+                index_cache["gz"] = gzip.compress(rendered, compresslevel=6)
+            headers = {
+                "Cache-Control": "no-cache",
+                "ETag": index_cache["etag"],
+                "Vary": "Accept-Encoding",
+            }
+            if request.headers.get("If-None-Match") == index_cache["etag"]:
+                return web.Response(status=304, headers=headers)
+            if "gzip" in request.headers.get("Accept-Encoding", ""):
+                headers["Content-Encoding"] = "gzip"
+                return web.Response(
+                    body=index_cache["gz"],
+                    content_type="text/html",
+                    charset="utf-8",
+                    headers=headers,
+                )
             return web.Response(
-                text=html,
+                body=index_cache["raw"],
                 content_type="text/html",
-                headers={"Cache-Control": "no-cache"},
+                charset="utf-8",
+                headers=headers,
             )
 
         async def asset(request):
-            path = files.get(request.match_info["name"])
-            if not path:
+            entry = assets.get(request.match_info["name"])
+            if not entry:
                 raise web.HTTPNotFound()
-            return web.FileResponse(
-                path,
-                headers={
-                    "Cache-Control": "public, max-age=3600"
-                    if path.name == "sdk.js"
-                    else "no-cache"
-                },
-            )
+            raw, gz, ctype, cache_control = entry
+            headers = {"Cache-Control": cache_control, "Vary": "Accept-Encoding"}
+            if "gzip" in request.headers.get("Accept-Encoding", ""):
+                headers["Content-Encoding"] = "gzip"
+                return web.Response(body=gz, headers=headers, content_type=ctype.split(";")[0], charset="utf-8")
+            return web.Response(body=raw, headers=headers, content_type=ctype.split(";")[0], charset="utf-8")
 
         app = web.Application(client_max_size=8192)
         app.router.add_get("/", index)

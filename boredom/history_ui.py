@@ -45,6 +45,7 @@ class ArchiveApp(App):
                     g.key(k)
         elif not self.modal and not self.game and k == "a":
             self.dates = archive.calendar_days()
+            self.dates.pop(archive.today().isoformat(), None)
             if self.dates and self.selected_day not in self.dates:
                 self.selected_day = max(self.dates)
             self.picking = False
@@ -123,7 +124,7 @@ class ArchiveApp(App):
             return super().overlay(s)
         y = (s.h - 20) // 2
         s.center(y, "Puzzle archive   /   Unranked", "a", bold=True)
-        s.center(y + 1, "Daily answers with new clues · Pacific dates", "m")
+        s.center(y + 1, "Supplied boards and remixes · Pacific dates", "m")
         if not self.dates:
             s.center(s.cy, "No past puzzles stored yet.", "m")
             s.bar(y + 19, [("Esc", "home", "esc")])
@@ -135,7 +136,7 @@ class ArchiveApp(App):
                 label = {
                     "trails": "Word Trails",
                     "link": "Hidden phrase",
-                    "ladder": "Jumbled ladder",
+                    "ladder": "Word ladder",
                 }.get(kind, GAMES[kind][0])
                 s.center(
                     y + 5 + i,
@@ -203,10 +204,11 @@ class ArchiveApp(App):
         else:
             s.grid(g)
         s.center(s.h - 4, g.done or g.note, "g" if g.outcome == "won" else "a")
+        label = "Board" if g.kind in archive.BOARDS.get(g.day, {}) else "Remix"
         elapsed = int(g.elapsed)
         s.center(
             s.h - 3,
-            f"{archive.TITLES[g.kind]} · Remix · {g.day} · {elapsed // 60:02}:{elapsed % 60:02}",
+            f"{archive.TITLES[g.kind]} · {label} · {g.day} · {elapsed // 60:02}:{elapsed % 60:02}",
             "m",
         )
         items = [

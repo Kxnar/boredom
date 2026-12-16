@@ -1,12 +1,15 @@
 """Dated, local solution facts. Readers never contact a puzzle site."""
 
+import atexit
 import json
 import os
 import sqlite3
-from contextlib import closing
+import threading
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from .supplied import BOARDS
 
 # First numbered release, in Pacific time.
 SCHEDULE = {
@@ -28,37 +31,168 @@ def today():
     return datetime.now(ZoneInfo("America/Los_Angeles")).date()
 
 
+_ROOT = Path(__file__).resolve().parents[1]
+if _ROOT.is_file():
+    _ROOT = _ROOT.parent
+_DEFAULT_DB = (_ROOT / ".archive/answers.db").resolve()
+_CACHE_LOCK = threading.Lock()
+_CONN = None
+_CONN_META = None
+_CACHE_KEY = None
+_CONFIRMED_CACHE = {}
+_CALENDAR_CACHE = {}
+_LOOKUP_CACHE = {}
+
+
+def _close_conn():
+    global _CONN, _CONN_META
+    with _CACHE_LOCK:
+        if _CONN is not None:
+            _CONN.close()
+            _CONN = None
+            _CONN_META = None
+
+
+atexit.register(_close_conn)
+
+
 def database():
     # The SSH child has a throwaway working directory. Locate local storage
     # beside the zipapp or the source package, identically for both clients.
-    root = Path(__file__).resolve().parents[1]
-    if root.is_file():
-        root = root.parent
-    return Path(
-        os.environ.get("BOREDOM_HISTORY", root / ".archive/answers.db")
-    ).resolve()
+    override = os.environ.get("BOREDOM_HISTORY")
+    if not override:
+        return _DEFAULT_DB
+    return Path(override).resolve()
+
+
+def _connection_locked():
+    global _CONN, _CONN_META
+    path = database()
+    try:
+        st = path.stat()
+    except OSError:
+        if _CONN is not None:
+            _CONN.close()
+            _CONN = None
+            _CONN_META = None
+        return None, (str(path), None)
+    meta = (str(path), st.st_dev, st.st_ino)
+    if _CONN is None or _CONN_META != meta:
+        if _CONN is not None:
+            _CONN.close()
+        _CONN = sqlite3.connect(
+            path.as_uri() + "?mode=ro", uri=True, check_same_thread=False
+        )
+        _CONN_META = meta
+    try:
+        version = _CONN.execute("PRAGMA data_version").fetchone()[0]
+    except sqlite3.OperationalError:
+        _CONN.close()
+        _CONN = None
+        _CONN_META = None
+        return None, (str(path), None)
+    return _CONN, (*meta, version, st.st_mtime_ns, st.st_size)
+
+
+def db_version():
+    with _CACHE_LOCK:
+        _, key = _connection_locked()
+        return key
+
+
+def _sync_cache(key):
+    global _CACHE_KEY
+    if _CACHE_KEY != key:
+        _CONFIRMED_CACHE.clear()
+        _CALENDAR_CACHE.clear()
+        _LOOKUP_CACHE.clear()
+        _CACHE_KEY = key
 
 
 def read(query, args):
     try:
-        with closing(sqlite3.connect(database().as_uri() + "?mode=ro", uri=True)) as db:
-            return db.execute(query, args).fetchall()
+        with _CACHE_LOCK:
+            conn, _ = _connection_locked()
+            if conn is None:
+                return []
+            return conn.execute(query, args).fetchall()
     except sqlite3.OperationalError:
         return []
 
 
+def confirmed(day):
+    key = db_version()
+    with _CACHE_LOCK:
+        _sync_cache(key)
+        cached = _CONFIRMED_CACHE.get(day)
+        if cached is not None:
+            return list(cached)
+    result = [
+        kind
+        for (kind,) in read(
+            """SELECT a.kind FROM answers a JOIN answer_refs r USING(day,kind)
+           WHERE a.day=? AND a.value=r.checked_value ORDER BY a.kind""",
+            (day,),
+        )
+    ]
+    with _CACHE_LOCK:
+        if _CACHE_KEY == key:
+            _CONFIRMED_CACHE[day] = tuple(result)
+    return result
+
+
 def calendar_days():
+    stamp = today().isoformat()
+    key = db_version()
+    with _CACHE_LOCK:
+        _sync_cache(key)
+        cached = _CALENDAR_CACHE.get(stamp)
+        if cached is not None:
+            return {day: list(kinds) for day, kinds in cached.items()}
     days = {}
     for day, kind in read(
         "SELECT day, kind FROM answers WHERE day < ? ORDER BY day",
-        (today().isoformat(),),
+        (stamp,),
     ):
         days.setdefault(day, []).append(kind)
+    for kind in confirmed(stamp):
+        days.setdefault(stamp, []).append(kind)
+    for day, boards in BOARDS.items():
+        if day <= stamp:
+            kinds = days.setdefault(day, [])
+            kinds.extend(k for k in boards if k not in kinds)
+    with _CACHE_LOCK:
+        if _CACHE_KEY == key:
+            _CALENDAR_CACHE[stamp] = {day: tuple(kinds) for day, kinds in days.items()}
     return days
 
 
 def lookup(day, kind):
-    if kind not in SCHEDULE or type(day) is not str or day >= today().isoformat():
+    stamp = today().isoformat()
+    if kind not in SCHEDULE or type(day) is not str or day > stamp:
         return None
-    rows = read("SELECT value FROM answers WHERE day=? AND kind=?", (day, kind))
-    return json.loads(rows[0][0]) if rows else None
+    # Supplied boards take precedence even after the Pacific date changes.
+    if kind in BOARDS.get(day, {}):
+        return BOARDS[day][kind]
+    key = db_version()
+    cache_id = (stamp, day, kind)
+    with _CACHE_LOCK:
+        _sync_cache(key)
+        if cache_id in _LOOKUP_CACHE:
+            return _LOOKUP_CACHE[cache_id]
+    if day == stamp:
+        rows = read(
+            """SELECT a.value FROM answers a JOIN answer_refs r USING(day,kind)
+            WHERE a.day=? AND a.kind=? AND a.value=r.checked_value""",
+            (day, kind),
+        )
+        value = json.loads(rows[0][0]) if rows else None
+    else:
+        rows = read("SELECT value FROM answers WHERE day=? AND kind=?", (day, kind))
+        value = json.loads(rows[0][0]) if rows else None
+    with _CACHE_LOCK:
+        if _CACHE_KEY == key:
+            if len(_LOOKUP_CACHE) > 256:
+                _LOOKUP_CACHE.clear()
+            _LOOKUP_CACHE[cache_id] = value
+    return value

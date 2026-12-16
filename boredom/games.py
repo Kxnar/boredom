@@ -495,7 +495,7 @@ class Game:
         elif self.kind == "fusion":
             self.merge(i)
 
-    def select_row(self, i):
+    def select_row(self, i, *, insert=False):
         if self.stage == "sort":
             self.pos = i
             if self.pick is None:
@@ -503,7 +503,10 @@ class Game:
             else:
                 self.remember()
                 a, b = self.pick - 1, i - 1
-                self.order[a], self.order[b] = self.order[b], self.order[a]
+                if insert:
+                    self.order.insert(b, self.order.pop(a))
+                else:
+                    self.order[a], self.order[b] = self.order[b], self.order[a]
                 self.pick = None
                 if self.order in (self.middle, self.middle[::-1]):
                     self.stage = "ends"
@@ -514,7 +517,7 @@ class Game:
             self.entry = ""
 
     def row_id(self, i):
-        reverse = self.order[0] == self.n - 2
+        reverse = self.n > 3 and self.order[0] == self.n - 2
         return (
             [self.n - 1] + self.order + [0]
             if reverse

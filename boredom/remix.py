@@ -1,6 +1,8 @@
 """Original unranked challenges using dated answer facts and fresh clues."""
 
+import copy
 import re
+import threading
 from functools import lru_cache
 from itertools import pairwise
 from math import isqrt
@@ -11,8 +13,18 @@ from .games import Game, category_match
 
 WORDS = {
     "link": "Guess a letter or the category. Eight misses.",
-    "ladder": "Unscramble each rung. One change per step.",
+    "ladder": "Solve clues, swap rows, then solve the ends.",
 }
+_TEMPLATE_LOCK = threading.Lock()
+_TEMPLATES = {}
+
+
+@lru_cache(maxsize=1)
+def _clues():
+    return dict(
+        line.split(":", 1)
+        for line in (p.DATA / "clues.txt").read_text().splitlines()
+    )
 
 
 @lru_cache
@@ -130,7 +142,9 @@ def grid_clues(rng, solution, binary):
 class Remix(Game):
     def __init__(self, kind, day, value):
         rng = p.seeded("archive-1-" + day, kind)
-        if kind == "crowns":
+        if isinstance(value, dict):
+            n = len(value["rungs" if kind == "ladder" else "rows"])
+        elif kind == "crowns":
             n = len(value)
         elif kind in ("circuit", "binary", "sudoku"):
             n = isqrt(len(value))
@@ -146,13 +160,43 @@ class Remix(Game):
             self.targets = [value.upper()]
             self.misses = 0
         elif kind == "ladder":
-            self.targets = value
-            self.mixed = []
-            for word in self.targets:
-                letters = list(word)
-                rng.shuffle(letters)
-                mix = "".join(letters)
-                self.mixed.append(mix if mix != word else word[1:] + word[:1])
+            self.middle = list(range(1, n - 1))
+            if isinstance(value, dict):
+                self.rungs = value["rungs"]
+                self.order = list(value["order"])
+            else:
+                clues = _clues()
+                self.rungs = []
+                for word in value:
+                    clue = clues.get(word.lower())
+                    if not clue:
+                        letters = list(word)
+                        rng.shuffle(letters)
+                        mixed = "".join(letters)
+                        clue = "Anagram of " + (
+                            mixed if mixed != word else word[1:] + word[:1]
+                        )
+                    self.rungs.append((word, clue))
+                self.order = rng.sample(self.middle, len(self.middle))
+            if len(self.middle) > 2 and self.order in (self.middle, self.middle[::-1]):
+                self.order[0], self.order[1] = self.order[1], self.order[0]
+            self.solved = set()
+            self.stage = "solve"
+            self.pos = 1
+        elif kind == "trails" and isinstance(value, dict):
+            self.board = list("".join(value["rows"]))
+            self.solution = [list(path) for path in value["paths"]]
+            self.words = [
+                "".join(self.board[i] for i in path) for path in self.solution
+            ]
+            self.found = []
+            self.pos = next(i for i, ch in enumerate(self.board) if ch != "·")
+        elif kind == "binary" and isinstance(value, dict):
+            self.board = list(map(int, "".join(value["rows"])))
+            self.links = value["links"].copy()
+            self.solution = list(next(p.binary_search(self.board, self.links)))
+            self.fixed = {i for i, v in enumerate(self.board) if v}
+            self.pos = self.board.index(0)
         elif kind == "trails":
             self.words = value.copy()
             rng.shuffle(self.words)
@@ -254,10 +298,47 @@ class Remix(Game):
                 f"{8 - self.misses} misses left",
                 "Tried  " + " ".join(self.guesses),
             ]
-        return [
-            f"{i + 1:2}  " + (word if word in self.guesses else " ".join(self.mixed[i]))
-            for i, word in enumerate(self.targets)
-        ]
+        rows = []
+        for i in range(self.n):
+            idx = self.row_id(i)
+            word = self.rungs[idx][0]
+            if i in (0, self.n - 1) and self.stage != "ends":
+                label = "Locked"
+            else:
+                label = word if idx in self.solved else " ".join("_" * len(word))
+            rows.append(f"{'>' if i == self.pos else ' '} {i + 1}  {label}")
+        if not self.done:
+            rows.append(self.ladder_clue())
+        return rows
+
+    def ladder_clue(self):
+        if self.stage == "sort":
+            return "Swap two rows (e.g. 2 4)"
+        return self.rungs[self.row_id(self.pos)][1]
+
+    def ladder_move(self, text):
+        if self.stage == "sort":
+            pair = re.fullmatch(r"(REORDER )?([1-9]) ([1-9])", text)
+            if pair:
+                a, b = int(pair[2]) - 1, int(pair[3]) - 1
+                if a != b and a in self.middle and b in self.middle:
+                    self.select_row(a)
+                    self.select_row(b, insert=bool(pair[1]))
+                    return
+            self.note = self.ladder_clue()
+            return
+        if text.isdigit() and len(text) == 1:
+            i = int(text) - 1
+            if i in self.active_rows() and self.row_id(i) not in self.solved:
+                self.select_row(i)
+                return
+        self.entry = text
+        self.submit()
+        if self.done:
+            self.finish("won", "Ladder solved")
+        elif self.stage == "sort" and self.order in (self.middle, self.middle[::-1]):
+            self.stage = "ends"
+            self.pos = 0
 
     def guess(self, text):
         text = text.strip().upper()
@@ -282,12 +363,8 @@ class Remix(Game):
                     self.note = "Try again"
             elif not set(re.findall("[A-Z]", self.targets[0])) - set(self.guesses):
                 self.finish("won", f"Revealed in {len(self.guesses)} letters")
-        elif text in self.targets and text not in self.guesses:
-            self.guesses.append(text)
-            if set(self.targets) == set(self.guesses):
-                self.finish("won", "All words found")
         else:
-            self.note = "Already found" if text in self.guesses else "Try another word"
+            self.ladder_move(text)
 
     def key(self, k):
         if not self.typing:
@@ -300,7 +377,7 @@ class Remix(Game):
         elif (
             len(k) == 1
             and k.isascii()
-            and (k.isalnum() or self.kind == "link" and k == " ")
+            and (k.isalnum() or k == " ")
             and len(self.entry) < (120 if self.kind == "link" else 18)
         ):
             self.entry += k.upper()
@@ -311,4 +388,13 @@ def open_game(day, kind):
     value = archive.lookup(day, kind)
     if value is None:
         raise ValueError("That puzzle is unavailable.")
-    return Remix(kind, day, value)
+    key = (day, kind, repr(value))
+    with _TEMPLATE_LOCK:
+        template = _TEMPLATES.get(key)
+    if template is None:
+        template = Remix(kind, day, value)
+        with _TEMPLATE_LOCK:
+            if len(_TEMPLATES) >= 64:
+                _TEMPLATES.pop(next(iter(_TEMPLATES)))
+            _TEMPLATES[key] = template
+    return copy.deepcopy(template)

@@ -1,4 +1,4 @@
-"""One recap after the first Boredom command of each UTC day in this guild."""
+"""One recap after the first Boredom command of each Pacific day in this guild."""
 
 import asyncio
 import base64
@@ -6,15 +6,18 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
 import aiohttp
 import discord
 
-from .arcade import Unavailable, utcnow
-from .boards import TITLES
-from .cards import render, score
+from boredom import archive
+
+from .arcade import Unavailable
+from .boards import DISPLAY as TITLES
+from .cards import render, result_card, score
 
 log = logging.getLogger("discord.boredom")
 
@@ -75,6 +78,11 @@ class Recaps:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             path = folder / "recaps.sqlite"
         self.db = sqlite3.connect(path)
+        if path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=NORMAL")
+        self._seen_day = None
+        self._seen = set()
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS members(
                 scope TEXT, player TEXT, uid TEXT, username TEXT, avatar TEXT, photo BLOB, seen TEXT,
@@ -93,10 +101,16 @@ class Recaps:
 
     def remember(self, uid, name, avatar):
         # Only verified Discord identities reach here. IDs stay on the bot host.
-        today = utcnow().date()
-        player = self.worker.player(uid, today.isoformat(), name)["player_id"]
+        today = archive.today().isoformat()
         if avatar and not re.fullmatch(r"(?:a_)?[0-9a-f]{32}", avatar):
             avatar = None
+        if self._seen_day != today:
+            self._seen_day = today
+            self._seen.clear()
+        seen_key = (uid, name, avatar)
+        if seen_key in self._seen:
+            return
+        player = self.worker.player(uid, today, name)["player_id"]
         with self.db:
             self.db.execute(
                 """
@@ -105,15 +119,17 @@ class Recaps:
                 photo=CASE WHEN avatar IS excluded.avatar THEN photo END,
                 avatar=excluded.avatar,seen=excluded.seen
             """,
-                (self.scope, player, str(uid), name, avatar, today.isoformat()),
+                (self.scope, player, str(uid), name, avatar, today),
             )
-        if (
-            player not in self.fetching
-            and not self.db.execute(
+        has_photo = bool(
+            self.db.execute(
                 "SELECT 1 FROM members WHERE scope=? AND player=? AND photo IS NOT NULL",
                 (self.scope, player),
             ).fetchone()
-        ):
+        )
+        if has_photo:
+            self._seen.add(seen_key)
+        elif player not in self.fetching:
             self.fetching.add(player)
             task = asyncio.create_task(self.download(player, uid, avatar))
             self.tasks.add(task)
@@ -127,7 +143,7 @@ class Recaps:
         )
         try:
             async with self.worker.http.get(
-                f"https://cdn.discordapp.com/{path}?size=64",
+                f"https://cdn.discordapp.com/{path}?size=128",
                 allow_redirects=False,
                 timeout=5,
             ) as result:
@@ -159,6 +175,67 @@ class Recaps:
                 ).decode("ascii")
         return result
 
+    def publish_result(self, client, active):
+        if active.replay or not active.saved or active.game.kind == "five":
+            return
+        task = asyncio.create_task(self.send_result(client, active))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def send_result(self, client, active):
+        try:
+            channel = client.get_channel(active.result_channel)
+            if channel is None:
+                channel = await client.fetch_channel(active.result_channel)
+            if getattr(getattr(channel, "guild", None), "id", None) != self.guild:
+                return
+            player = active.request["player_id"]
+            row = self.db.execute(
+                "SELECT photo FROM members WHERE scope=? AND player=? AND uid=?",
+                (self.scope, player, str(active.user_id)),
+            ).fetchone()
+            photo = row[0] if row else None
+            kind = active.game.kind
+            won = active.game.outcome == "won"
+            name = active.alias
+            verb = "solved" if won else "ran out of guesses on"
+            elapsed = score({"game": kind, "elapsed_ms": active.elapsed})
+            text = f"<@{active.user_id}> {verb} **{TITLES[kind]}** in **{elapsed}**" + (
+                " 🎉" if won else ""
+            )
+            stream = await asyncio.to_thread(
+                result_card, name, kind, active.elapsed, won, photo
+            )
+            kwargs = {
+                "view": client.play_games[kind],
+                "allowed_mentions": discord.AllowedMentions(
+                    users=[discord.Object(id=active.user_id)],
+                    roles=False,
+                    everyone=False,
+                    replied_user=False,
+                ),
+            }
+            with closing(
+                discord.File(
+                    stream,
+                    filename=f"daily-{kind}.png",
+                    description=f"{name} {verb} {TITLES[kind]} in {elapsed}",
+                )
+            ) as upload:
+                try:
+                    await channel.send(text, file=upload, **kwargs)
+                except discord.Forbidden:
+                    await channel.send(text, **kwargs)
+        except (
+            discord.HTTPException,
+            aiohttp.ClientError,
+            TimeoutError,
+            sqlite3.Error,
+            OSError,
+            ValueError,
+        ):
+            log.warning("Could not post daily result. The score was saved.")
+
     async def announce(self, channel, view):
         if (
             not channel
@@ -166,7 +243,7 @@ class Recaps:
         ):
             return
         async with self.lock:
-            day = (utcnow().date() - timedelta(days=1)).isoformat()
+            day = (archive.today() - timedelta(days=1)).isoformat()
             if (
                 self.done == day
                 or self.db.execute(

@@ -505,6 +505,8 @@ class Canvas:
                     and g.labels.get(i) == 1 + sum(j in g.labels for j in g.path)
                 ):
                     bg = "s"
+                if kind == "trails" and v == "·":
+                    label, bg = " ", "d"
                 paths = [g.path] if kind == "circuit" else [g.path] + g.found
                 for j, path in enumerate(paths):
                     if i in path:

@@ -8,9 +8,10 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from boredom import archive, collect, wordle
+from boredom import archive, collect, unscramble, wordle
 from boredom.games import Game
 from boredom.hosted import HostedApp
+from boredom.puzzles import binary_search
 from boredom.remix import Remix, open_game
 from test_boredom import finish, submit
 from test_hosted import init, render, snapshot, start
@@ -81,6 +82,52 @@ class History(unittest.TestCase):
         with patch("boredom.archive.today", return_value=date(2026, 12, 9)):
             self.assertIsNotNone(archive.lookup("2026-12-08", "binary"))
 
+    def test_reference_checks_are_date_bound_and_persist_across_rollover(self):
+        day = archive.today()
+        stamp = day.isoformat()
+        url = unscramble.reference_url(stamp, "link")
+        num = (day - archive.FIRST["link"]).days + 1
+        page = (
+            f"<title>LinkedIn Pinpoint Answer Today — No. {num}, Tuesday, December 8, 2026</title>"
+            f'<link rel="canonical" href="{url}">'
+            '<div class="ah-answer">River fish</div>'
+        )
+        index = (
+            '<a href="/linkedin/pinpoint-answer/2026-12-08/">'
+            '<a href="/linkedin/zip-answer/2026-12-09/">'
+            '<a href="/linkedin/wend-answer/2025-01-01/">'
+        )
+        self.assertEqual(list(unscramble.listings(index, day)), [(stamp, "link")])
+        self.assertFalse(
+            unscramble.matches(
+                "link", day, "River fish", page.replace("December 8", "December 7")
+            )
+        )
+        self.assertFalse(
+            unscramble.matches(
+                "link", day, "River fish", page.replace(url, url + "other")
+            )
+        )
+        self.assertFalse(unscramble.matches("link", day, "Other", page))
+        with (
+            patch("boredom.unscramble.download", side_effect=[index, page]),
+            patch("boredom.unscramble.time.sleep"),
+        ):
+            self.assertEqual(unscramble.refresh(self.db, day), 8)
+        self.assertEqual(archive.confirmed(stamp), ["link"])
+        self.assertEqual(archive.calendar_days()[stamp], ["link"])
+        self.assertIsNone(archive.lookup(stamp, "binary"))
+        daily = open_game(stamp, "link")
+        with patch("boredom.archive.today", return_value=date(2026, 12, 9)):
+            self.assertEqual(vars(daily), vars(open_game(stamp, "link")))
+        with self.db:
+            self.db.execute(
+                "UPDATE answers SET value=? WHERE day=? AND kind='link'",
+                ('"Different"', stamp),
+            )
+        self.assertIsNone(archive.lookup(stamp, "link"))
+        self.assertNotIn(stamp, archive.calendar_days())
+
     def test_missing_row_retries_only_that_game(self):
         with self.db:
             self.db.execute("DELETE FROM answers WHERE kind='link' AND day=?", (DAY,))
@@ -101,11 +148,48 @@ class History(unittest.TestCase):
                 if kind == "link":
                     submit(game, value.lower())
                 elif kind == "ladder":
-                    for word in value:
-                        submit(game, word)
+                    for i in (1, 0, 2):
+                        submit(game, value[i])
                 else:
                     finish(game)
                 self.assertEqual(game.outcome, "won")
+
+    def test_supplied_boards_survive_pacific_rollover(self):
+        day = "2026-12-15"
+        for current in (date(2026, 12, 15), date(2026, 12, 16)):
+            with patch("boredom.archive.today", return_value=current):
+                self.assertEqual(
+                    set(archive.calendar_days()[day]), {"binary", "trails", "ladder"}
+                )
+                self.assertIsNone(archive.lookup(day, "crowns"))
+                tango = open_game(day, "binary")
+                self.assertEqual(tango.links, {(8, 9): False})
+                self.assertEqual(len(tango.fixed), 10)
+                self.assertEqual(
+                    list(binary_search(tango.board, tango.links)),
+                    [tuple(tango.solution)],
+                )
+                wend = open_game(day, "trails")
+                self.assertEqual("".join(wend.board), "B·E·HLAZRCTO·ETCRMBAH·E·M")
+                wend.trace(1)
+                self.assertFalse(wend.path)
+                for game in (tango, wend):
+                    finish(game)
+                    self.assertEqual(game.outcome, "won")
+                g = open_game(day, "ladder")
+                self.assertIn("coffee", g.ladder_clue())
+                self.assertEqual(sum("Locked" in line for line in g.prompt()), 2)
+                submit(g, "SLIM")
+                self.assertFalse(g.solved)
+                for _ in range(5):
+                    submit(g, g.rungs[g.row_id(g.pos)][0])
+                self.assertEqual(g.stage, "sort")
+                for cmd in ("2 5", "4 6", "5 6"):
+                    submit(g, cmd)
+                self.assertEqual(g.stage, "ends")
+                for _ in range(2):
+                    submit(g, g.rungs[g.row_id(g.pos)][0])
+                self.assertEqual(g.outcome, "won")
 
     def test_hidden_category_and_limited_guesses(self):
         g = open_game(DAY, "link")

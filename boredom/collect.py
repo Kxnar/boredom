@@ -14,7 +14,7 @@ from contextlib import closing
 from datetime import timedelta
 from itertools import pairwise
 
-from . import wordle
+from . import unscramble, wordle
 from .archive import FIRST, TITLES, database, today
 
 # No verified entry for Crossclimb #13. Some indexes repeat #14 for
@@ -222,4 +222,11 @@ if __name__ == "__main__":
             print(f"{count} historical Wordle dates added", flush=True)
         except (ValueError, subprocess.CalledProcessError) as exc:
             print("Wordle update failed:", type(exc).__name__, flush=True)
-        raise SystemExit(bool(update(db, today(), args.days)))
+        through = today()
+        missing = update(db, through, args.days)
+        try:
+            missing += unscramble.refresh(db, through)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            print("Answer cross-check failed:", type(exc).__name__, flush=True)
+            missing += 1
+        raise SystemExit(bool(missing))

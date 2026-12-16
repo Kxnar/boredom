@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild sdk.js --bundle --minify --format=esm --target=es2020 --outdir=dist && esbuild app.js style.css --bundle --external:./sdk.js --format=esm --minify --target=es2020 --outdir=dist && gzip -knf dist/sdk.js dist/app.js dist/style.css"
+    "build": "esbuild app.js style.css --bundle --format=esm --minify --target=es2020 --outdir=dist && gzip -knf dist/app.js dist/style.css"
   },
   "dependencies": { "@discord/embedded-app-sdk": "2.5.0" },
   "devDependencies": { "esbuild": "0.28.2" }

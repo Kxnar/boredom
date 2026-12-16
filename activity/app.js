@@ -1,23 +1,39 @@
+import { bindLadder, reorderWithSwaps } from "./ladder.js";
+import * as fusion from "./fusion.js";
+import { extendPath, zipRoute } from "./trace.js";
 import { options, preferences, change } from "./preferences.js";
+import { DiscordSDK } from "./sdk.js";
+const appId = document.documentElement.dataset.app;
+const practice = appId === "practice";
+let earlySdk = null,
+  earlySdkError = null;
+if (!practice) {
+  try {
+    earlySdk = new DiscordSDK(appId);
+  } catch (e) {
+    earlySdkError = e;
+  }
+}
+const touch = matchMedia("(pointer: coarse)");
 const $ = (id) => document.getElementById(id);
 const games = {
   binary: [
-    "Binairo+",
+    "Tango",
     "Balance the sun and moon",
     "Use equal numbers of suns and moons in each row and column. No three in a row. = means match and × means opposite. Dots mark locked pieces.",
   ],
   crowns: [
-    "Crowns",
+    "Queens",
     "One crown per region",
-    "Place one crown in every colour, row and column. Crowns cannot touch, even diagonally.",
+    "Place one crown in every colour, row and column. Queens cannot touch, even diagonally.",
   ],
   circuit: [
-    "Circuit",
+    "Zip",
     "Trace a single path",
     "Drag from 1 or tap neighbouring cells. Visit the numbers in order, cover every cell and finish at the last number. White lines are walls.",
   ],
   patches: [
-    "Patchwork",
+    "Patches",
     "Divide the grid into boxes",
     "Drag or tap two corners. Each box needs one clue. The number gives its area, the outline shows whether it’s wide, tall or square. Tap a finished box to remove it.",
   ],
@@ -27,15 +43,21 @@ const games = {
     "Select a cell and a digit. Use 1 through 6 once per row, column and 2×3 box. Dots mark fixed clues.",
   ],
   fusion: [
-    "Fusion",
+    "Sumbreak",
     "Merge down to one",
-    "Select a tile and an equal neighbour to merge them onto the second tile. ×2 doubles a neighbour. Leave one tile.",
+    "Tap two equal neighbours or drag one onto the other. They merge on the second tile. ×2 doubles a neighbour. Leave one tile.",
   ],
-  five: [
-    "Five",
-    "Find the hidden word",
-    "Guess in six tries. Mint means the letter is in place, gold means it belongs elsewhere and grey means absent or already counted.",
+  trails: [
+    "Wend",
+    "Trace hidden words",
+    "Connect adjacent letters horizontally or vertically. Use every letter once. Gaps cannot be crossed.",
   ],
+  ladder: [
+    "Crossclimb",
+    "Build a word ladder",
+    "Solve the middle clues. Drag a word into position to reorder the ladder. Tap two words to swap them. When neighbours differ by one letter, solve the ends. Some archive clues are anagrams.",
+  ],
+  link: ["Pinpoint", "Reveal the phrase", "Guess letters or the full category. You can miss eight times."],
 };
 const tips = {
   binary: "Equal halves · No triples · = same · × opposite",
@@ -43,8 +65,8 @@ const tips = {
   circuit: "Drag from 1 or tap the next square",
   patches: "Drag a box or tap opposite corners",
   sudoku: "Pick a square, then a number",
-  fusion: "Pick two neighbouring tiles",
-  five: "Type a five-letter word",
+  fusion: "Tap two neighbours or drag to merge",
+  five: "Guess a five-letter word",
 };
 const colors = ["#ffb695", "#8ab4fc", "#95dfb2", "#eed881", "#bdabfe", "#ff97b2", "#65d0d2"];
 const tile = (x, y, color, number = "") =>
@@ -60,6 +82,12 @@ const sun =
   ).join("");
 const moon = '<path fill="#98bafe" d="M30 5A17 17 0 1 0 35 29 15 15 0 0 1 30 5Z"/>';
 const icons = {
+  trails:
+    '<path d="M4 7l8 25 8-17 8 17 8-25" stroke="#65d0d2" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  ladder:
+    '<path d="M9 4v32M31 4v32M9 9h22M9 20h22M9 31h22" stroke="#ff97b2" stroke-width="5" stroke-linecap="round"/>',
+  link: '<g fill="none" stroke="#ffc45c" stroke-width="4"><circle cx="20" cy="20" r="16"/><circle cx="20" cy="20" r="7"/></g>',
+
   binary:
     '<g transform="scale(.65)">' + sun + '</g><g transform="translate(13 13) scale(.7)">' + moon + "</g>",
   crowns: '<g color="#c5acff">' + crown + "</g>",
@@ -85,19 +113,13 @@ $("logo").innerHTML = icon(
   '<path fill="currentColor" fill-rule="evenodd" d="M0 0h3v1H1v1h2v1H1v1h2v1H0zM3 1h1v1H3zM3 3h1v1H3zM6 0h3v1H6zM5 1h1v3H5zM9 1h1v3H9zM6 4h3v1H6zM11 0h3v1h-2v1h2v1h-2v2h-1zM14 1h1v1h-1zM14 3h1v2h-1zM16 0h4v1h-3v1h2v1h-2v1h3v1h-4zM21 0h3v1h-2v3h2v1h-3zM24 1h1v3h-1zM27 0h3v1h-3zM26 1h1v3h-1zM30 1h1v3h-1zM27 4h3v1h-3zM32 0h1v1h1v1h-1v3h-1zM34 2h1v1h-1zM36 0h1v5h-1V2h-1V1h1z"/>',
 ).replace("40 40", "37 5");
 $("date").textContent =
-  new Date().toLocaleDateString("en-GB", { timeZone: "UTC", day: "numeric", month: "short" }) + " · UTC";
+  new Date().toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", day: "numeric", month: "short" });
 const extras = {
-  trails: [
-    "Wend",
-    "Trace hidden words",
-    "Connect adjacent letters horizontally or vertically. Use every letter once. Gaps cannot be crossed.",
+  five: [
+    "Wordle",
+    "Choose a historical puzzle",
+    "Guess in six tries. Mint means the letter is in place, gold means it belongs elsewhere and grey means absent or already counted.",
   ],
-  ladder: [
-    "Crossclimb",
-    "Unscramble the ladder",
-    "Unscramble each row. Neighbours differ by one letter. Type any answer, then press Enter.",
-  ],
-  link: ["Pinpoint", "Reveal the phrase", "Guess letters or the full category. You can miss eight times."],
 };
 const allGames = { ...games, ...extras };
 const board = $("board");
@@ -110,8 +132,25 @@ let ticket,
   gesture,
   busy = false,
   page = 0;
-let brush, queued;
-const practice = document.documentElement.dataset.app === "practice";
+let brush, queued, fromArchive, cancelDrag;
+let confirmedFusion;
+const SNAP_KEY = "boredom-snap:" + appId;
+const CAL_KEY = "boredom-cal:" + appId;
+const AUTH_KEY = "boredom-auth:" + appId;
+const boardCache = new Map();
+let synced = false,
+  lastSync = 0,
+  calendarSynced = false,
+  calendarPromise = null,
+  scoresPromise = null;
+let todayInfo = null;
+try {
+  const rawToday = $("today")?.textContent?.trim();
+  if (rawToday && rawToday.startsWith("{")) todayInfo = JSON.parse(rawToday);
+} catch {}
+const formatDay = (stamp, options, locale = "en-GB") =>
+  new Date(stamp + "T12:00Z").toLocaleDateString(locale, { ...options, timeZone: "UTC" });
+const shortDay = (stamp) => formatDay(stamp, { day: "numeric", month: "short" }, "en-US");
 function button(label, onclick, cls = "") {
   const b = document.createElement("button");
   b.textContent = label;
@@ -125,6 +164,8 @@ function duration(ms) {
   return [Math.floor(s / 60), s % 60].map((x) => String(x).padStart(2, "0")).join(":");
 }
 function show(view) {
+  cancelDrag?.();
+  cancelDrag = null;
   for (const id of ["home", "detail", "play", "history"]) $(id).hidden = id !== view;
   if (game && !game.outcome) pauseClock();
   game = gesture = held = null;
@@ -155,10 +196,15 @@ async function api(action, body = {}) {
         ...(ticket ? { Authorization: "Bearer " + ticket } : {}),
       },
     });
-    if (res.status === 401 || res.status === 403) throw new Error("Reopen boredom from your Discord server.");
+    if (res.status === 401 || res.status === 403) {
+      const err = new Error("Reopen boredom from your Discord server.");
+      err.status = res.status;
+      throw err;
+    }
     const data = await res.json();
     if (data.error) throw new Error(data.error);
     if (!res.ok && !data.kind) throw new Error("Could not load this puzzle.");
+    if (res.status === 409 && data.kind) data.conflict = true;
     return data;
   } finally {
     clearTimeout(timeout);
@@ -182,6 +228,8 @@ function settings() {
   });
 }
 function sheet(title) {
+  gesture?.tile?.cancel();
+  cancelDrag?.();
   pauseClock();
   held = gesture = null;
   $("contents").replaceChildren();
@@ -213,6 +261,7 @@ $("info").onclick = () => {
       ? "Only submitted guesses count. Take your time."
       : "Timing starts on your first move. Leaving the board or opening help or settings pauses it. After a minute without moves it pauses automatically.";
   $("contents").append(note);
+  if (touch.matches) return;
   const shortcuts = document.createElement("p");
   shortcuts.textContent = "Esc goes back · Backtick opens settings · ? opens help";
   $("contents").append(shortcuts);
@@ -232,28 +281,33 @@ function portrait(alias, photos) {
   }
   return holder;
 }
+function renderResults(kind, data) {
+  const container = $("results");
+  if (!data?.rows?.length) return;
+  const header = document.createElement("h2");
+  header.textContent = titleOf(kind) + " · Server results";
+  container.replaceChildren(header);
+  for (const row of data.rows) {
+    const line = document.createElement("div");
+    line.className = "rank" + (data.alias === row.alias ? " mine" : "");
+    const position = document.createElement("span");
+    position.textContent = "#" + row.rank;
+    const name = document.createElement("b");
+    name.textContent = row.alias;
+    const result = document.createElement("span");
+    result.textContent = scoreText(kind, row);
+    line.append(position, portrait(row.alias, data.photos), name, result);
+    container.append(line);
+  }
+  container.hidden = false;
+}
 async function showResults(kind) {
   const view = page;
   const container = $("results");
   try {
     const data = await api("results", { game: kind });
-    if (view !== page || !data.rows.length) return;
-    const header = document.createElement("h2");
-    header.textContent = titleOf(kind) + " · Server results";
-    container.replaceChildren(header);
-    for (const row of data.rows) {
-      const line = document.createElement("div");
-      line.className = "rank" + (data.alias === row.alias ? " mine" : "");
-      const position = document.createElement("span");
-      position.textContent = "#" + row.rank;
-      const name = document.createElement("b");
-      name.textContent = row.alias;
-      const result = document.createElement("span");
-      result.textContent = scoreText(kind, row);
-      line.append(position, portrait(row.alias, data.photos), name, result);
-      container.append(line);
-    }
-    container.hidden = false;
+    if (view !== page) return;
+    renderResults(kind, data);
   } catch {
     if (page === view) {
       container.replaceChildren(button("Retry server results", () => showResults(kind)));
@@ -262,7 +316,7 @@ async function showResults(kind) {
   }
 }
 for (const [kind, [name, subtitle]] of Object.entries(allGames)) {
-  const b = button("", () => details(kind), "game");
+  const b = button("", () => (kind === "five" ? archiveMenu(kind) : details(kind)), "game");
   b.innerHTML =
     (icons[kind] ? icon(icons[kind]) : "") +
     "<span><strong>" +
@@ -274,117 +328,234 @@ for (const [kind, [name, subtitle]] of Object.entries(allGames)) {
     '"></span>';
   $(games[kind] ? "games" : "extras").append(b);
 }
-function progress(snap) {
+function persistSnapshot(snap) {
+  if (practice || !snap?.day) return;
+  try {
+    localStorage.setItem(SNAP_KEY, JSON.stringify(snap));
+  } catch {}
+}
+function progress(snap, persist = true) {
   snapshot = snap;
+  if (snap.day) $("date").textContent = shortDay(snap.day);
   $("count").textContent =
-    Object.values(snap.attempts).filter((x) => x.status === "won").length + "/7 solved";
-  $("player").textContent = practice ? "Practice" : "@" + snap.alias;
+    Object.values(snap.attempts || {}).filter((x) => x.status === "won").length + "/9 solved";
+  $("player").textContent = practice ? "Practice" : snap.alias ? "@" + snap.alias : "";
   for (const kind in games) {
-    const a = snap.attempts[kind];
+    const a = snap.attempts?.[kind];
     $("mark-" + kind).textContent =
       a?.status === "won"
         ? "✓ " + scoreText(kind, a)
-        : { lost: "6/6", started: a?.resumable || practice ? "Resume" : "Closed", abandoned: "Closed" }[
+        : { lost: "Out", started: a?.resumable || practice ? "Resume" : "Closed", abandoned: "Closed" }[
             a?.status
-          ] || "Play";
+          ] || (pacificPuzzle(snap, kind) ? "Play" : "Pending");
   }
+  if (persist) persistSnapshot(snap);
+}
+function recordLocalAttempt(state) {
+  if (!state || state.replay || !games[state.kind]) return;
+  if (!snapshot) {
+    snapshot = {
+      day: state.day,
+      pacific: state.day,
+      alias: state.alias || "",
+      attempts: {},
+      supplied: todayInfo?.supplied || [],
+      confirmed: todayInfo?.confirmed || [],
+    };
+  }
+  snapshot.attempts ||= {};
+  snapshot.attempts[state.kind] = state.outcome
+    ? {
+        status: state.outcome,
+        elapsed_ms: state.elapsed ?? null,
+        guesses: state.guesses?.length ?? null,
+        resumable: false,
+      }
+    : {
+        status: "started",
+        elapsed_ms: null,
+        guesses: null,
+        resumable: true,
+      };
+  progress(snapshot);
+}
+function hydrate() {
+  let cached = null;
+  if (!practice) {
+    try {
+      cached = JSON.parse(localStorage.getItem(SNAP_KEY));
+    } catch {}
+    try {
+      const cal = JSON.parse(localStorage.getItem(CAL_KEY));
+      if (cal?.data?.dates && (!todayInfo || cal.day === todayInfo.day)) historyData = cal.data;
+    } catch {}
+  }
+  if (todayInfo?.day) {
+    const sameDay = cached?.day === todayInfo.day;
+    progress(
+      {
+        day: todayInfo.day,
+        pacific: todayInfo.day,
+        alias: cached?.alias || "",
+        attempts: sameDay ? cached.attempts || {} : {},
+        supplied: todayInfo.supplied || [],
+        confirmed: todayInfo.confirmed || [],
+      },
+      false,
+    );
+  } else if (cached?.day) {
+    progress(cached, false);
+  }
+}
+hydrate();
+function refreshScores() {
+  if (scoresPromise) return scoresPromise;
+  scoresPromise = api("scores")
+    .then((snap) => {
+      synced = true;
+      lastSync = Date.now();
+      progress(snap);
+      if (!$("detail").hidden && currentKind) describe();
+      return snap;
+    })
+    .finally(() => {
+      scoresPromise = null;
+    });
+  return scoresPromise;
 }
 async function home() {
   currentKind = null;
   const view = show("home");
+  if (snapshot) progress(snapshot, false);
+  if (synced && !practice && Date.now() - lastSync < 60000) return;
   try {
     await connected;
-    const snap = await api("scores");
-    if (page === view) progress(snap);
+    if (view !== page) return;
+    if (!synced || practice || Date.now() - lastSync >= 60000) await refreshScores();
   } catch (e) {
-    if (view === page) error(e, home);
+    if (view === page && !snapshot) error(e, home);
   }
+}
+function pacificPuzzle(snap, kind) {
+  return snap?.supplied?.includes(kind) || snap?.confirmed?.includes(kind);
 }
 function describe() {
   const kind = currentKind;
-  const a = snapshot?.attempts[kind];
+  const a = snapshot?.attempts?.[kind];
   $("name").textContent = titleOf(kind);
   $("emblem").innerHTML = icons[kind] ? icon(icons[kind]) : "";
   $("emblem").hidden = !icons[kind];
   $("goal").textContent = allGames[kind][1];
   $("description").textContent = allGames[kind][2];
+  const pending = !a && !pacificPuzzle(snapshot, kind);
   $("daily").hidden = !games[kind];
-  $("daily").textContent =
-    a?.status === "won" || a?.status === "lost"
-      ? a.status === "lost"
-        ? "Out of guesses"
-        : "Solved · " + scoreText(kind, a)
-      : a?.status === "started"
-        ? "Resume puzzle"
-        : practice
-          ? "Play practice puzzle"
-          : "Play today’s puzzle";
-  $("daily").disabled = !!a && !a.resumable && !practice;
-  if ($("daily").disabled && a.status === "started") $("daily").textContent = "Attempt closed";
-  $("dailyInfo").textContent = $("daily").disabled
-    ? "Today’s attempt is closed. Play a past puzzle in the archive."
-    : !games[kind]
-      ? "Choose a date for an unranked remix."
-      : (practice ? "Practice · " : "One daily attempt · ") +
-        (kind === "five" ? "Six guesses, no clock" : "Timing starts on your first move");
+  const retry = a && (a.status !== "started" || !a.resumable);
+  $("daily").disabled = pending;
+  $("daily").textContent = pending ? "Puzzle pending" : retry ? "Retry" : a ? "Resume puzzle"
+    : practice ? "Play practice puzzle" : "Play today’s puzzle";
+  $("daily").onclick = () => openGame(kind, retry ? snapshot.day : null);
+  $("dailyInfo").textContent = pending ? "Waiting for today’s puzzle. No attempt used."
+    : retry ? "Retrying won’t change your daily result."
+    : (practice ? "Practice · " : "One daily attempt · ") + "Timing starts on your first move";
 }
 function details(kind) {
   const view = show("detail");
   currentKind = kind;
   describe();
+  if (synced && !practice) return;
   connected
-    .then(() => api("scores"))
-    .then((snap) => {
-      if (page === view) {
-        progress(snap);
-        describe();
-      }
+    .then(() => {
+      if (page === view && (!synced || practice)) return refreshScores();
     })
     .catch((e) => {
-      if (page === view) error(e, () => details(kind));
+      if (page === view && !snapshot) error(e, () => (kind === "five" ? archiveMenu(kind) : details(kind)));
     });
 }
-$("daily").onclick = () => openGame(currentKind);
 $("archive").onclick = $("past").onclick = () => archiveMenu(currentKind);
 document.querySelector("#detail .back").onclick = home;
-document.querySelector("#history .back").onclick = () => details(currentKind);
-const formatDay = (stamp, options) =>
-  new Date(stamp + "T12:00Z").toLocaleDateString("en-GB", { ...options, timeZone: "UTC" });
+document.querySelector("#history .back").onclick = () =>
+  currentKind === "five" ? home() : details(currentKind);
 
+function loadCalendar() {
+  if (calendarPromise) return calendarPromise;
+  calendarPromise = api("calendar")
+    .then((data) => {
+      historyData = data;
+      calendarSynced = true;
+      if (!practice) {
+        try {
+          localStorage.setItem(
+            CAL_KEY,
+            JSON.stringify({ day: todayInfo?.day || snapshot?.day || "", data }),
+          );
+        } catch {}
+      }
+      return data;
+    })
+    .finally(() => {
+      calendarPromise = null;
+    });
+  return calendarPromise;
+}
+function prefetchCalendar() {
+  if (!calendarSynced && !calendarPromise) loadCalendar().catch(() => {});
+}
+function renderCalendar(data, kind) {
+  const dates = Object.keys(data.dates).filter((day) => data.dates[day].includes(kind));
+  if (!dates.length) {
+    $("months").hidden = true;
+    $("calendar").replaceChildren();
+    $("chosen").textContent = "No past puzzles stored yet.";
+    return;
+  }
+  if (!dates.includes(chosenDay)) chosenDay = dates.at(-1);
+  const months = [...new Set(dates.map((day) => day.slice(0, 7)))];
+  $("month").replaceChildren();
+  for (const m of months) {
+    $("month").add(new Option(formatDay(m + "-01", { month: "long", year: "numeric" }), m));
+  }
+  $("month").value = chosenDay.slice(0, 7);
+  $("months").hidden = false;
+  drawMonth();
+}
 async function archiveMenu(kind) {
   currentKind = kind;
   $("historyTitle").textContent = titleOf(kind) + " archive";
   $("archiveHint").textContent =
     kind === "five"
       ? "Historical Wordle answers · Select a date to play unranked"
-      : "Choose a date · Unranked remixes · Pacific time";
+      : "Select a date to play unranked";
   const view = show("history");
   game = gesture = null;
-  $("chosen").textContent = "Loading…";
+  if (historyData) {
+    renderCalendar(historyData, kind);
+    if (!calendarSynced) {
+      const before = Object.keys(historyData.dates).length;
+      connected
+        .then(() => loadCalendar())
+        .then((data) => {
+          if (view === page && Object.keys(data.dates).length !== before) renderCalendar(data, kind);
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+  $("chosen").textContent = "";
   $("calendar").replaceChildren();
-
   $("months").hidden = true;
+  const slow = setTimeout(() => {
+    if (view === page && !historyData) $("chosen").textContent = "Loading…";
+  }, 450);
   try {
     await connected;
-    const data = await api("calendar");
     if (view !== page) return;
-    historyData = data;
-    const dates = Object.keys(data.dates).filter((day) => data.dates[day].includes(kind));
-    if (!dates.length) {
-      $("chosen").textContent = "No past puzzles stored yet.";
-      return;
-    }
-    if (!dates.includes(chosenDay)) chosenDay = dates.at(-1);
-    const months = [...new Set(dates.map((day) => day.slice(0, 7)))];
-    $("month").replaceChildren();
-    for (const m of months) {
-      $("month").add(new Option(formatDay(m + "-01", { month: "long", year: "numeric" }), m));
-    }
-    $("month").value = chosenDay.slice(0, 7);
-    $("months").hidden = false;
-    drawMonth();
+    const data = await loadCalendar();
+    if (view !== page) return;
+    renderCalendar(data, kind);
   } catch (e) {
     if (page === view) error(e, () => archiveMenu(kind));
+  } finally {
+    clearTimeout(slow);
   }
 }
 function drawMonth() {
@@ -406,7 +577,7 @@ function drawMonth() {
     const stamp = month + "-" + String(d).padStart(2, "0");
     const day = button(d, () => {
       chosenDay = stamp;
-      openGame(currentKind, stamp);
+      openGame(currentKind, stamp, true);
     });
     if (d === 1) day.style.gridColumnStart = String(offset + 1);
     day.dataset.day = stamp;
@@ -415,7 +586,7 @@ function drawMonth() {
     if (stamp === chosenDay) day.setAttribute("aria-current", "date");
     grid.append(day);
   }
-  $("chosen").textContent = matchMedia("(pointer: coarse)").matches
+  $("chosen").textContent = touch.matches
     ? "Tap a highlighted date to play."
     : "Pick a date to play · [ and ] change month";
 }
@@ -430,41 +601,79 @@ $("next").onclick = () => {
 };
 
 function renderWords() {
-  board.className = "jumble";
+  const sort = game.stage === "sort";
+  board.className = sort ? "jumble sorting" : "jumble";
   board.replaceChildren();
   game.prompt.forEach((text, i) => {
-    const row = document.createElement("div");
-    row.textContent = text;
-    if (game.kind === "ladder") {
-      if (prefs.initial && !game.solved[i]) row.textContent += "  ·  " + game.initials[i] + "…";
-      if (game.solved[i]) row.classList.add("found");
-      if (prefs.edges && game.solved[i] && game.solved[i - 1]) row.classList.add("linked");
+    if (game.kind === "link") {
+      const row = document.createElement("div");
+      row.textContent = text;
+      board.append(row);
+      return;
+    }
+    const locked = game.stage !== "ends" && (i === 0 || i === game.size - 1);
+    const row = button(text.slice(2).trim(), () => {
+      if (!busy && i !== game.selected) move(String(i + 1));
+    }, "rung");
+    row.disabled = locked || !!game.outcome || (!sort && game.solved[i]);
+    row.classList.toggle("locked", locked);
+    row.classList.toggle("found", game.solved[i]);
+    row.setAttribute("aria-pressed", !sort && game.selected === i && !game.outcome);
+    if (sort) row.textContent = text.trim().split(/\s+/).at(-1);
+    if (!locked && prefs.initial && !game.solved[i])
+      row.textContent = row.textContent.replace("_", game.initials[i]);
+    if (prefs.edges && game.solved[i] && game.solved[i - 1]) {
+      const letters = (j) => game.prompt[j].trim().split(/\s+/).at(-1);
+      if ([...letters(i)].filter((c, j) => c !== letters(i - 1)[j]).length === 1)
+        row.classList.add("linked");
     }
     board.append(row);
   });
   if (game.outcome) return;
-  const form = document.createElement("form");
-  const input = document.createElement("input");
-  input.placeholder = game.kind === "link" ? "Letter or category" : "Enter a word";
-  input.setAttribute("aria-label", input.placeholder);
-  input.maxLength = game.kind === "link" ? 120 : 18;
-  input.autocomplete = "off";
-  input.value = word;
-  input.oninput = () => {
-    word = input.value;
-  };
-  const submit = button("Guess", null, "action");
-  form.onsubmit = (e) => {
-    e.preventDefault();
-    if (input.value && !busy) move(input.value);
-  };
-  form.append(input, submit);
-  $("controls").append(form);
-  if (prefs.keyboard) keyboard();
-  if (!$("sheet").open && !matchMedia("(pointer: coarse)").matches) input.focus({ preventScroll: true });
+  if (sort) {
+    cancelDrag = bindLadder(board, move, status);
+    return;
+  }
+  if (game.kind === "link") {
+    const guess = document.createElement("output");
+    guess.id = "guess";
+    guess.setAttribute("aria-label", "Letter or category");
+    $("controls").append(guess);
+  }
+  showGuess();
+  keyboard();
+  if (game.replay && touch.matches) controls([["Hint", hint]]);
+  else if (game.stage && game.replay)
+    controls([["Reveal row", () => move("!reveal")], ["Hint", hint]]);
+}
+
+function showGuess() {
+  if (game.kind === "five") return renderFive();
+  if (game.kind === "link") {
+    $("guess").textContent = word || "Letter or category";
+    $("guess").classList.toggle("empty", !word);
+    return;
+  }
+  const i = game.selected;
+  let j = 0;
+  board.children[i].textContent = game.prompt[i].slice(2).trim().replace(/_/g, () => {
+    const index = j++;
+    return word[index] || (prefs.initial && index === 0 ? game.initials[i] : "_");
+  });
+}
+const hintDeadlines = new Map();
+const hintKey = () => game.kind + "/" + game.day;
+function updateHint() {
+  const button = $("hint");
+  if (!button || !touch.matches) return;
+  const seconds = Math.ceil(((hintDeadlines.get(hintKey()) || 0) - Date.now()) / 1000);
+  const label = seconds > 0 ? "Hint (" + seconds + "s)" : "Hint";
+  if (button.textContent !== label) button.textContent = label;
+  button.disabled = seconds > 0;
 }
 function tick() {
   if (!game) return;
+  updateHint();
   const el = $("metric");
   if (game.kind === "five") {
     el.textContent = game.guesses.length + "/6 guesses";
@@ -487,12 +696,24 @@ function beginGesture() {
 }
 async function hint() {
   const view = page;
-  if (!game?.replay || !games[game.kind] || busy || game.outcome) return;
+  if (!game?.replay || busy || game.outcome || (!$("hint") && game.kind === "trails")) return;
+  const key = hintKey();
+  if (touch.matches) {
+    if (hintDeadlines.get(key) > Date.now()) return;
+    hintDeadlines.set(key, Date.now() + 30000);
+    updateHint();
+  }
+  if (game.kind === "ladder") return move("!hint");
   try {
     const data = await api("hint", identity(game));
-    if (page === view && data.hint) status(data.hint);
+    if (!data.hint) throw new Error();
+    if (page === view) status(data.hint);
   } catch (e) {
-    if (page === view) status("No hint available for this position.");
+    hintDeadlines.delete(key);
+    if (page === view) {
+      updateHint();
+      status("No hint available for this position.");
+    }
   }
 }
 function pauseClock() {
@@ -504,7 +725,7 @@ function pauseClock() {
   }
   api("pause", identity(game)).catch(() => {});
 }
-async function openGame(kind, day = null) {
+function preparePlay(kind, day = null, archived = false) {
   const view = show("play");
   currentKind = kind;
   prefs = options(kind);
@@ -517,77 +738,170 @@ async function openGame(kind, day = null) {
   board.replaceChildren();
   board.className = kind;
   $("title").textContent = titleOf(kind);
+  fromArchive = archived;
   $("remix").hidden = !day;
-  $("remix").textContent = day
-    ? formatDay(day, { day: "numeric", month: "short", year: "numeric" }) + " · Unranked"
-    : "";
+  $("remix").textContent = day ? shortDay(day) : "";
   $("past").hidden = !!day;
-  document.querySelector("#play .back").onclick = () => (day ? archiveMenu(kind) : details(kind));
+  const backButton = document.querySelector("#play .back");
+  backButton.onclick = archived ? () => archiveMenu(kind) : home;
+  backButton.setAttribute("aria-label", archived ? "Back to archive" : "Back to daily puzzles");
   $("controls").replaceChildren();
   $("shortcuts").replaceChildren();
   $("metric").textContent = "";
-  status("Opening puzzle…");
-  try {
-    await connected;
-    if (page !== view) return;
-    const state = await api(day ? "replay" : "open", { game: kind, day });
-    if (view !== page) return;
-    game = state;
+  status("");
+  return view;
+}
+function applyGameState(state, kind) {
+  game = state;
+  confirmedFusion = kind === "fusion" ? state : null;
+  startTime = performance.now();
+  cursor =
+    game.path?.at(-1) ??
+    game.cells?.findIndex((v, i) => v !== "·" && !game.fixed?.includes(i) && (kind !== "fusion" || v)) ??
+    0;
+  if (cursor < 0) cursor = 0;
+  if (!state.replay) boardCache.set(kind, state);
+  recordLocalAttempt(state);
+  render();
+}
+function mountGame(state, kind, day = null, archived = false) {
+  preparePlay(kind, day, archived);
+  applyGameState(state, kind);
+}
+async function openGame(kind, day = null, archived = false) {
+  const view = preparePlay(kind, day, archived);
+  const cached = !day && boardCache.get(kind);
+  if (cached && snapshot?.attempts?.[kind]?.resumable) {
+    game = cached;
+    confirmedFusion = kind === "fusion" ? cached : null;
     startTime = performance.now();
     cursor =
       game.path?.at(-1) ??
       game.cells?.findIndex((v, i) => v !== "·" && !game.fixed?.includes(i) && (kind !== "fusion" || v)) ??
       0;
     if (cursor < 0) cursor = 0;
+    busy = true;
     render();
+  }
+  const slow = setTimeout(() => {
+    if (page === view && !game) status("Opening puzzle…");
+  }, 450);
+  try {
+    await connected;
+    if (page !== view) return;
+    const state = await api(day ? "replay" : "open", { game: kind, day });
+    if (view !== page) return;
+    busy = false;
+    applyGameState(state, kind);
   } catch (e) {
-    if (page === view) error(e, () => details(kind));
+    if (page === view) {
+      busy = false;
+      game = null;
+      error(e, () => (kind === "five" ? archiveMenu(kind) : details(kind)));
+    }
+  } finally {
+    clearTimeout(slow);
   }
 }
-async function move(text) {
+async function move(text, animation) {
   if (!game || game.outcome) return;
+  if (game.kind === "fusion" && text === "undo") {
+    if (!game.undo) return;
+    selected = null;
+    gesture?.tile?.cancel();
+    gesture = null;
+    if (game.history?.length) {
+      const before = game.cells;
+      game = fusion.restore(game);
+      drawFusion();
+      fusion.split(board, before, game.cells);
+    }
+  }
+  let prediction = game.kind === "fusion" ? game : null;
   if (busy) {
     if (game.guesses || game.prompt) return;
-    queued.push({ text, prefs });
+    // Undoing an unsent merge needs no round trip in either direction.
+    if (prediction && text === "undo" && queued.at(-1)?.text.includes(":")) {
+      queued.pop();
+      return;
+    }
+    queued.push({ text, prefs, prediction });
     return;
   }
-  const view = page;
+  const view = page, pending = queued;
   busy = true;
-  let config = prefs;
+  let config = prefs, round = identity(game);
   try {
     while (text) {
-      const state = await api("move", { ...identity(game), move: text, options: config });
-      if (view !== page) {
+      const send = (command, revision = round.revision) =>
+        api("move", { ...round, revision, move: command, options: config });
+      const state = round.game === "ladder" && !game.reorder && text.startsWith("reorder ")
+        ? await reorderWithSwaps(text, send, game.prompt)
+        : await send(text);
+      if (animation) await animation;
+      // Commit already displayed Sumbreak moves even if the player goes back to the menu.
+      const matched = prediction && fusion.matches(prediction, state);
+      const more = !state.outcome && pending.length && (!prediction || matched);
+      if (view !== page && !(matched && more)) {
         if (state.running) api("pause", identity(state)).catch(() => {});
         return;
       }
-      if (!state.outcome && queued.length) {
-        game.revision = state.revision;
-        const next = queued.shift();
+      // A matching acknowledgement must not redraw over a newer move or a held tile.
+      if (prediction && view === page) {
+        if (matched) state.history = prediction.history;
+        else {
+          queued = [];
+          selected = gesture = null;
+        }
+        confirmedFusion = state;
+      }
+      if (more) {
+        round = identity(state);
+        if (view === page) game.revision = state.revision;
+        const next = pending.shift();
         text = next.text;
         config = next.prefs;
+        prediction = next.prediction;
+        // The server records a separate undo step for each coordinate pair.
+        while (
+          prediction && text !== "undo" && text.length < 150 &&
+          pending[0]?.prefs === config && pending[0].text !== "undo"
+        ) {
+          const merge = pending.shift();
+          text += " " + merge.text;
+          prediction = merge.prediction;
+        }
         // Combine strokes but never concatenate a command with another move.
         if (/^[A-P]\d+=\d$/.test(text)) {
-          while (queued[0]?.prefs === config && text.length < 150 && /^[A-P]\d+=\d$/.test(queued[0].text))
-            text += " " + queued.shift().text;
+          while (pending[0]?.prefs === config && text.length < 150 && /^[A-P]\d+=\d$/.test(pending[0].text))
+            text += " " + pending.shift().text;
         }
         continue;
       }
       if (state.guesses?.length > game.guesses?.length || game.prompt) word = "";
       if (state.outcome) held = gesture = null;
       game = state;
+      if (!state.replay) boardCache.set(state.kind, state);
+      if (state.outcome) recordLocalAttempt(state);
       if (state.kind === "circuit") cursor = state.path.at(-1);
       startTime = performance.now();
       busy = false;
       if (document.hidden || $("sheet").open) pauseClock();
-      render();
+      if (matched && !state.outcome) updateUndo();
+      else render(matched);
+      if (gesture?.path) previewPath(gesture.path);
       break;
     }
   } catch (e) {
     if (view === page) {
       busy = false;
       queued = [];
-      error(e, game.replay ? () => archiveMenu(game.kind) : () => openGame(game.kind));
+      if (prediction) {
+        game = confirmedFusion;
+        selected = gesture = null;
+        render();
+      }
+      error(e, fromArchive ? () => archiveMenu(game.kind) : game.replay ? home : () => openGame(game.kind));
     }
   }
 }
@@ -597,6 +911,7 @@ function status(text, style = "") {
 }
 function instructions() {
   const kind = game.kind;
+  if (touch.matches) return paintable() ? ["Tap to cycle."] : [];
   const grid = !game.guesses && !game.prompt;
   const pair = kind === "binary" ? ["sun", "moon"] : ["exclude", "crown"];
   if (prefs.reverse) pair.reverse();
@@ -608,19 +923,11 @@ function instructions() {
     fusion: "Space selects a tile and then a destination",
     patches: "Space selects opposite corners or removes a box",
     trails: "Space selects letters · Backspace trims the path",
-    five: "Type your guess · Enter submits · Backspace erases",
-    ladder: "Type an unscrambled word · Enter submits",
-    link: "Type a letter or a phrase · Enter submits",
   };
   const rows = [];
-  if (paintable())
-    rows.push(
-      matchMedia("(pointer: coarse)").matches
-        ? "Tap to cycle or choose a tool below."
-        : "Left: " + pair[0] + " · Right: " + pair[1] + " · Repeat to erase",
-    );
+  if (paintable()) rows.push("Left cycles from " + pair[0] + " · Right cycles from " + pair[1]);
   if (grid) rows.push("Arrow keys or H J K L to move · U Undo");
-  rows.push(actions[kind]);
+  if (actions[kind]) rows.push(actions[kind]);
   if (prefs.counts) rows.push("Gold numbers show suns left. Blue numbers show moons left.");
   if (prefs.hold)
     rows.push(
@@ -628,7 +935,7 @@ function instructions() {
     );
   return rows;
 }
-function render() {
+function render(keepGrid = false) {
   const { kind, outcome } = game;
   if (game.record) {
     $("remix").hidden = false;
@@ -648,11 +955,16 @@ function render() {
   $("shortcuts").replaceChildren();
   board.classList.toggle("textStyle", prefs.style === "Text");
   tick();
+  cancelDrag?.();
+  cancelDrag = null;
   if (game.prompt) renderWords();
   else if (kind === "five") renderFive();
-  else renderGrid();
+  else if (!keepGrid) renderGrid();
   if (outcome) {
-    if (!game.replay && !practice && game.saved && !$("results").hasChildNodes()) showResults(kind);
+    if (!game.replay && !practice && game.saved && !$("results").hasChildNodes()) {
+      if (game.results) renderResults(kind, game.results);
+      else showResults(kind);
+    }
     const score = kind === "five" ? game.guesses.length + "/6 guesses" : duration(game.elapsed);
     status(
       game.result + " · " + score + (!game.replay && !practice && !game.saved ? " · Save pending" : ""),
@@ -661,72 +973,64 @@ function render() {
     controls(
       game.replay
         ? [
-            ["Play again", () => openGame(kind, game.day)],
-            ["Calendar", () => archiveMenu(kind), "action"],
+            ["Retry", () => openGame(kind, game.day, fromArchive)],
+            !fromArchive
+              ? ["All games", home, "action"]
+              : ["Calendar", () => archiveMenu(kind), "action"],
           ]
         : [
             ["All games", home, "action"],
-            ...(!game.saved && !practice ? [["Retry save", () => openGame(kind)]] : []),
+            ...(game.saved ? [["Retry", () => openGame(kind, game.day, fromArchive)]]
+              : !practice ? [["Retry save", () => openGame(kind)]] : []),
           ],
     );
     return;
   }
+  if (game.stage === "sort") return;
   if (kind === "trails") {
     const summary = document.createElement("div");
     summary.className = "trail-words";
-    summary.textContent = game.words
-      .map((w, i) => (prefs.starts && w.startsWith("·") ? game.starts[i] + w.slice(1) : w))
-      .join("  ");
-    if (prefs.trace && game.path.length)
-      summary.textContent += "  → " + game.path.map((i) => game.cells[i]).join("");
+    for (const [i, w] of game.words.entries()) {
+      const row = document.createElement("span");
+      const hidden = w.startsWith("·");
+      row.setAttribute("aria-label", hidden ? w.length + " letters" : w);
+      for (const [j, letter] of [...w].entries()) {
+        const tile = document.createElement("b");
+        tile.textContent = hidden ? (prefs.starts && !j ? game.starts[i] : "") : letter;
+        row.append(tile);
+      }
+      summary.append(row);
+    }
+    if (prefs.trace) {
+      const current = document.createElement("output");
+      current.textContent = game.path.map((i) => game.cells[i]).join("") || "\u00a0";
+      summary.append(current);
+    }
     $("controls").append(summary);
   }
   const rows = instructions();
   const line = paintable() ? rows.shift() : tips[kind] || allGames[kind][1];
-  status(game.note || line, game.note ? "warn" : "");
-  if (prefs.keys && prefs.controls && !matchMedia("(pointer: coarse)").matches)
+  const note = touch.matches ? game.note?.replace("Backspace to trim", "Undo to trim") : game.note;
+  status(note || game.clue || line, note ? "warn" : "");
+  if (prefs.keys && prefs.controls && !touch.matches)
     $("shortcuts").textContent = rows.slice(0, 2).join("\n");
   if (game.prompt) return;
   if (kind === "five") {
-    if (prefs.keyboard) keyboard();
-    else if (matchMedia("(pointer: coarse)").matches) {
-      const input = document.createElement("input");
-      input.type = "text";
-      input.maxLength = 5;
-      input.autocomplete = "off";
-      input.placeholder = "Type guess";
-      input.setAttribute("aria-label", "Five-letter guess");
-      input.value = word;
-      input.oninput = () => {
-        word = input.value
-          .toUpperCase()
-          .replace(/[^A-Z]/g, "")
-          .slice(0, 5);
-        input.value = word;
-        renderFive();
-      };
-      const form = document.createElement("form");
-      form.onsubmit = (e) => {
-        e.preventDefault();
-        letter("Enter");
-      };
-      form.append(input, button("Guess", null, "action"));
-      $("controls").append(form);
-    }
-    if (game.replay && prefs.controls) controls([["Hint", hint]]);
+    keyboard();
+    if (game.replay && (prefs.controls || touch.matches)) controls([["Hint", hint]]);
     return;
   }
-  if (!prefs.controls && !matchMedia("(pointer: coarse)").matches) return;
+  if (!prefs.controls && !touch.matches) return;
   const tools = [];
-  if (game.replay && games[kind]) tools.push(["Hint", hint]);
+  if (game.replay && (touch.matches || kind !== "trails")) tools.push(["Hint", hint]);
   if (kind === "sudoku") {
     controls([...Array(6)].map((_, i) => [String(i + 1), () => digit(i + 1)]));
     tools.push(
       [prefs.notes ? "Pencil ✓" : "Pencil", pencil, prefs.notes ? "action" : ""],
-      ["Erase", () => digit(0)],
+      ...(!touch.matches ? [["Erase", () => digit(0)]] : []),
     );
   }
-  if (paintable()) {
+  if (paintable() && !touch.matches) {
     const set = pieces[prefs.pieces] || pieces.Sky;
     const labels =
       kind === "binary"
@@ -744,18 +1048,26 @@ function render() {
     );
     if (brush !== null) status("Painting · Select the same tool to release");
   }
-  if (kind === "sudoku" || paintable()) tools.push(["Check", () => move("check")]);
+  if (!touch.matches && (kind === "sudoku" || paintable())) tools.push(["Check", () => move("check")]);
   tools.push(["↶ Undo", () => move("undo")]);
   controls(tools);
-  const undo = $("controls").lastElementChild.lastElementChild;
-  undo.disabled = !game.undo && !busy;
-  undo.setAttribute("aria-label", "Undo");
+  $("controls").lastElementChild.lastElementChild.setAttribute("aria-label", "Undo");
+  updateUndo();
+}
+function updateUndo() {
+  const undo = $("controls").querySelector('[aria-label="Undo"]');
+  if (undo) undo.disabled = !game.undo && (game.kind === "fusion" || !busy);
 }
 function controls(items) {
   const box = document.createElement("div");
   box.className = "tools";
-  for (const args of items) box.append(button(...args));
+  for (const args of items) {
+    const b = button(...args);
+    if (args[1] === hint) b.id = "hint";
+    box.append(b);
+  }
   $("controls").append(box);
+  updateHint();
 }
 function renderFive() {
   board.replaceChildren();
@@ -771,33 +1083,26 @@ function renderFive() {
 }
 function letter(key) {
   if (!game || game.outcome || busy) return;
-  if (game.prompt) {
-    const input = $("controls").querySelector("input");
-    if (key === "Enter") input.form.requestSubmit();
-    else {
-      input.value = (key === "Backspace" ? input.value.slice(0, -1) : input.value + key).slice(
-        0,
-        input.maxLength,
-      );
-      word = input.value;
-    }
-    return;
-  }
+  const limit = game.kind === "five" ? 5 : game.kind === "link" ? 120
+    : game.prompt[game.selected].match(/_/g).length;
   if (key === "Enter") {
-    if (word.length === 5) move(word);
-    else status("Enter five letters", "warn");
+    if (game.kind === "five" && word.length !== limit) status("Enter five letters", "warn");
+    else if (word.trim()) move(word.trim());
     return;
   }
   if (key === "Backspace") word = word.slice(0, -1);
-  else if (/^[A-Z]$/.test(key) && word.length < 5) word += key;
-  status(tips.five);
-  renderFive();
+  else if (word.length < limit) word += key;
+  if (game.kind === "five") status(tips.five);
+  else if (game.stage) status(game.clue);
+  showGuess();
 }
-function keyboard() {
+function keyboard(numbers = game.kind === "ladder" && /^\d$/.test(game.initials[game.selected])) {
+  for (const row of $("controls").querySelectorAll(".keys")) row.remove();
+  const layout = numbers ? ["12345", "67890", "!<"] : ["QWERTYUIOP", "ASDFGHJKL", "!ZXCVBNM<"];
   const marks = {};
   for (const [guess, feedback] of game.guesses || [])
     [...guess].forEach((v, i) => (marks[v] = Math.max(marks[v] ?? 0, feedback[i])));
-  for (const keys of ["QWERTYUIOP", "ASDFGHJKL", "!ZXCVBNM<"]) {
+  for (const keys of layout) {
     const row = document.createElement("div");
     row.className = keys[0] === "A" ? "keys middle" : "keys";
     for (const key of keys) {
@@ -810,7 +1115,16 @@ function keyboard() {
       b.setAttribute("aria-label", name);
       row.append(b);
     }
-    $("controls").append(row);
+    $("controls").insertBefore(row, $("controls").querySelector(".tools"));
+  }
+  if (game.kind === "link") {
+    const space = document.createElement("div");
+    space.className = "keys middle";
+    space.append(
+      button(numbers ? "ABC" : "123", () => keyboard(!numbers)),
+      button("Space", () => letter(" "), "wide"),
+    );
+    $("controls").insertBefore(space, $("controls").querySelector(".tools"));
   }
 }
 const coordinate = (i) => String.fromCharCode(65 + (i % game.size)) + (Math.floor(i / game.size) + 1);
@@ -820,13 +1134,17 @@ function digit(value) {
     status("Pick a square first");
     return;
   }
-  write(selected ?? cursor, value);
+  const i = selected ?? cursor;
+  write(i, touch.matches && !prefs.notes && game.cells[i] === value ? 0 : value);
 }
 function paintable() {
   return game.kind === "binary" || game.kind === "crowns";
 }
+function pathPoints(path) {
+  return path.map((i) => `${(i % game.size) + 0.5},${Math.floor(i / game.size) + 0.5}`).join(" ");
+}
 function line(path) {
-  const points = path.map((i) => `${(i % game.size) + 0.5},${Math.floor(i / game.size) + 0.5}`).join(" ");
+  const points = pathPoints(path);
   return `<polyline points="${points}" stroke="#90dfae" stroke-width=".15" fill="none" stroke-linejoin="round" stroke-linecap="round"/>`;
 }
 function pencil() {
@@ -932,9 +1250,7 @@ function decorate(cell, i) {
     g.kind === "fusion" &&
     prefs.targets &&
     selected !== null &&
-    v &&
-    (v === g.cells[selected] || v === -1 || g.cells[selected] === -1) &&
-    Math.abs((selected % n) - x) + Math.abs(Math.floor(selected / n) - y) === 1
+    !fusion.mergeError(g, selected, i)
   )
     cell.classList.add("target");
   if (g.kind === "circuit" && prefs.next && g.labels[i] === 1 + g.path.filter((k) => g.labels[k]).length)
@@ -961,8 +1277,10 @@ function renderGrid() {
     if (g.kind === "binary" && v) cell.innerHTML = useSvg ? icon(v === 1 ? sun : moon) : symbols[v - 1];
     if (g.kind === "sudoku") cell.textContent = v || "";
     if (g.kind === "trails") {
-      cell.textContent = v;
-      if (v === "·") cell.classList.add("gap");
+      if (v === "·") {
+        cell.classList.add("gap");
+        cell.setAttribute("aria-label", coordinate(i) + " blocked");
+      } else cell.textContent = v;
       if (g.path.includes(i)) cell.classList.add("selected");
       const found = g.found.findIndex((path) => path.includes(i));
       if (found >= 0) {
@@ -1054,8 +1372,35 @@ function write(i, v) {
   renderGrid();
   move(coordinate(i) + "=" + v);
 }
+function drawFusion() {
+  renderGrid();
+  updateUndo();
+  status(game.finishing ? "Finishing…" : game.note || tips.fusion, game.note ? "warn" : "");
+}
+function mergeTiles(from, to, offset) {
+  const source = board.children[from];
+  selected = null;
+  const error = fusion.mergeError(game, from, to);
+  if (error) {
+    renderGrid();
+    status(error, "warn");
+    return;
+  }
+  game = fusion.merge(game, from, to, prefs.dead);
+  drawFusion();
+  fusion.slide(board, from, to, source, offset);
+  move(coordinate(from) + ":" + coordinate(to));
+}
 function tap(i) {
   const g = game;
+  if (g.kind === "fusion") {
+    if (g.finishing) return;
+    if (selected !== null && selected !== i) return mergeTiles(selected, i);
+    selected = selected === i || !g.cells[i] ? null : i;
+    drawFusion();
+    if (selected !== null) fusion.selectTile(board.children[i]);
+    return;
+  }
   if (g.fixed?.includes(i)) return;
   if (paintable()) {
     const value = brush ?? (g.cells[i] + (prefs.reverse ? 2 : 1)) % 3;
@@ -1063,7 +1408,7 @@ function tap(i) {
     return;
   }
   if (g.kind === "trails") {
-    move(coordinate(i));
+    if (g.cells[i] !== "·") move(coordinate(i));
     return;
   }
   if (g.kind === "patches" && boxAt(i) >= 0) {
@@ -1071,16 +1416,30 @@ function tap(i) {
     move(coordinate(i));
     return;
   }
+  if (g.kind === "patches" && selected === null && g.labels[i]?.[0] === 1) {
+    move(coordinate(i) + ":" + coordinate(i));
+    return;
+  }
   if (selected !== null && g.kind !== "sudoku") {
     const first = selected;
     selected = null;
-    if (first !== i || g.kind !== "fusion") move(coordinate(first) + ":" + coordinate(i));
+    move(coordinate(first) + ":" + coordinate(i));
     renderGrid();
     return;
   }
-  if (g.kind === "fusion" && !g.cells[i]) return;
   selected = i;
   renderGrid();
+}
+function previewPath(path) {
+  if (game.kind === "trails") {
+    for (const cell of board.children) cell.classList.toggle("selected", path.includes(+cell.dataset.i));
+    const current = document.querySelector(".trail-words output");
+    if (current) current.textContent = path.map((i) => game.cells[i]).join("") || "\u00a0";
+  } else {
+    board.querySelector(".head")?.classList.remove("head");
+    board.children[path.at(-1)].classList.add("head");
+    board.querySelector("polyline").setAttribute("points", pathPoints(path));
+  }
 }
 function updateGesture(i) {
   if (!gesture || i == null || gesture.last === i) return;
@@ -1091,42 +1450,10 @@ function updateGesture(i) {
     gesture.visited.add(i);
     if (gesture.paint && prefs.empty && g.cells[i]) return;
     write(i, gesture.paint);
-  } else if (g.kind === "trails") {
-    if (g.cells[i] === "·" || gesture.trail.includes(i)) return;
-    gesture.trail.push(i);
-    board.children[i].classList.add("selected");
-  } else if (g.kind === "circuit") {
-    const diff = i - gesture.last;
-    const step =
-      diff === n
-        ? "D"
-        : diff === -n
-          ? "U"
-          : (i % n === 0 && diff === 1) || (i % n === n - 1 && diff === -1)
-            ? null
-            : diff === 1
-              ? "R"
-              : diff === -1
-                ? "L"
-                : null;
-    if (
-      !step ||
-      gesture.route.length >= 150 ||
-      g.walls.some(([a, b]) => a === Math.min(i, gesture.last) && b === Math.max(i, gesture.last))
-    )
-      return;
-    gesture.route += step;
-    const path = gesture.path;
-    if (path.includes(i)) {
-      if (!prefs.trim) {
-        gesture.route = gesture.route.slice(0, -1);
-        return;
-      }
-      path.length = path.indexOf(i) + 1;
-    } else path.push(i);
-    board
-      .querySelector("polyline")
-      .setAttribute("points", path.map((j) => [(j % n) + 0.5, Math.floor(j / n) + 0.5].join(",")).join(" "));
+  } else if (gesture.path) {
+    gesture.dragged = true;
+    extendPath(g, gesture.path, i, prefs.trim, true);
+    previewPath(gesture.path);
   } else if (g.kind === "patches") {
     const a = gesture.first;
     if (prefs.area) {
@@ -1158,12 +1485,14 @@ board.oncontextmenu = (e) => {
 };
 board.onpointerdown = (e) => {
   if (!game || game.outcome || game.kind === "five" || !e.isPrimary || ![0, 2].includes(e.button)) return;
+  if (game.finishing || gesture?.tile) return;
   const cell = e.target.closest("[data-i]");
   if (!cell) return;
   e.preventDefault();
   const i = +cell.dataset.i;
   keyboardFocus = false;
   cursor = i;
+  if (game.kind === "trails" && (game.cells[i] === "·" || game.found.some((word) => word.includes(i)))) return;
   if (game.fixed?.includes(i)) {
     status("Fixed clue · choose an empty square");
     return;
@@ -1179,20 +1508,30 @@ board.onpointerdown = (e) => {
     else if (game.undo) move("undo");
     return;
   }
+  if (game.kind === "fusion" && !game.cells[i]) {
+    if (selected !== null) tap(i);
+    return;
+  }
   if (["circuit", "trails", "patches", "fusion"].includes(game.kind)) beginGesture();
   board.setPointerCapture(e.pointerId);
-  gesture = { first: i, last: game.path?.at(-1) ?? i, route: "", path: game.path?.slice() };
+  gesture = { first: i, last: i };
+  if (game.kind === "fusion") {
+    gesture.tile = fusion.press(board, game, i, e);
+    return;
+  }
+  if (game.kind === "trails" || game.kind === "circuit") {
+    const path = game.path.slice();
+    const index = path.indexOf(i);
+    if (game.kind === "trails" && index < 0) path.splice(0, path.length, i);
+    else extendPath(game, path, i, prefs.trim, false);
+    gesture.path = path;
+    previewPath(path);
+    return;
+  }
   if (paintable()) {
-    const direct = e.pointerType === "mouse" || e.button === 2;
-    const v = (e.button === 2) !== prefs.reverse ? 2 : 1;
+    const step = (e.button === 2) !== prefs.reverse ? 2 : 1;
     const paint =
-      brush !== null && e.button !== 2
-        ? brush
-        : direct
-          ? game.cells[i] === v
-            ? 0
-            : v
-          : (game.cells[i] + (prefs.reverse ? 2 : 1)) % 3;
+      brush !== null && e.button !== 2 ? brush : (game.cells[i] + step) % 3;
     Object.assign(gesture, { paint, visited: new Set([i]) });
     write(i, paint);
     return;
@@ -1210,39 +1549,62 @@ board.onpointerdown = (e) => {
     }
     return;
   }
-  if (game.kind === "trails") {
-    gesture.trail = [];
-    gesture.last = null;
-  }
-  updateGesture(i);
 };
-board.onpointermove = (e) => {
-  if (!gesture || !e.isPrimary) return;
+function samplePointer(e) {
   const cell = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-i]");
   if (cell) updateGesture(+cell.dataset.i);
+}
+board.onpointermove = (e) => {
+  if (!gesture || !e.isPrimary) return;
+  if (gesture.tile) {
+    if (gesture.tile.pointerId === e.pointerId) gesture.tile.track(e);
+    return;
+  }
+  if (gesture.path) for (const sample of e.getCoalescedEvents?.() || []) samplePointer(sample);
+  samplePointer(e);
 };
-board.onpointercancel = () => {
+board.onlostpointercapture = (e) => {
+  if (gesture?.tile?.pointerId === e.pointerId) board.onpointercancel(e);
+};
+board.onpointercancel = (e) => {
+  if (gesture?.tile && gesture.tile.pointerId !== e.pointerId) return;
+  if (gesture?.path) previewPath(game.path);
   gesture = null;
   if (game && !game.prompt && game.kind !== "five") renderGrid();
 };
 board.onpointerup = (e) => {
   if (!gesture || !e.isPrimary) return;
-  const { first, last, route, trail } = gesture;
+  if (gesture.tile) {
+    if (gesture.tile.pointerId !== e.pointerId) return;
+    const { tile, first } = gesture;
+    gesture = null;
+    const drop = tile.release(e);
+    if (drop.tap) tap(first);
+    else if (drop.target != null) mergeTiles(first, drop.target, drop.offset);
+    else if (drop.error) status(drop.error, "warn");
+    return;
+  }
+  if (gesture.path) samplePointer(e);
+  const { first, last, path, dragged } = gesture;
   gesture = null;
   if (paintable() || game.kind === "sudoku") return;
-  if (trail) {
-    if (trail.length) move(trail.map(coordinate).join(" "));
+  if (game.kind === "trails") {
+    if (dragged) {
+      game.path = [];
+      previewPath(game.path);
+      move("trace " + path.map(coordinate).join(" "));
+    } else tap(first);
     return;
   }
   if (game.kind === "circuit") {
-    if (route) move(route);
-    else {
-      status("Start at the gold ring and move one square.");
-      renderGrid();
-    }
+    const route = zipRoute(game.path, path, game.size);
+    if (route) {
+      game.path = path;
+      move(route);
+    } else if (!dragged && first !== game.path.at(-1)) status("Start at the gold ring and move one square.");
     return;
   }
-  if (first !== last && ["fusion", "patches"].includes(game.kind)) {
+  if (first !== last && game.kind === "patches") {
     selected = null;
     move(coordinate(first) + ":" + coordinate(last));
   } else tap(first);
@@ -1266,7 +1628,7 @@ function navigate(event) {
     detail: { a: "archive" },
     history: { "[": "prev", "]": "next" },
   };
-  if (view === "home" && /^[1-7]$/.test(key)) {
+  if (view === "home" && /^[1-9]$/.test(key)) {
     event.preventDefault();
     $("games").children[Number(key) - 1].click();
     return;
@@ -1331,6 +1693,9 @@ window.addEventListener("keyup", (e) => {
   if (held?.key === e.key) held = null;
 });
 window.addEventListener("blur", () => {
+  cancelDrag?.();
+  gesture?.tile?.cancel();
+  if (gesture?.path) previewPath(game.path);
   held = gesture = null;
   pauseClock();
 });
@@ -1361,8 +1726,8 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (!game) return navigate(e);
-  if (game.prompt || game.outcome || gesture || e.target.matches("input,select")) return;
-  if (game.replay && (key === "I" || (key === "i" && game.kind !== "five"))) {
+  if (game.prompt || game.guesses || game.outcome || gesture || e.target.matches("input,select")) return;
+  if (game.replay && key.toLowerCase() === "i") {
     hint();
     return;
   }
@@ -1371,13 +1736,6 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (["Enter", " "].includes(key) && e.target.matches("button:focus-visible") && !keyboardFocus) return;
-  if (game.kind === "five") {
-    if (/^[a-z]$/i.test(key) || ["Enter", "Backspace"].includes(key)) {
-      e.preventDefault();
-      letter(key.length === 1 ? key.toUpperCase() : key);
-    }
-    return;
-  }
   const dir = directions[key];
   if (
     !dir &&
@@ -1442,37 +1800,108 @@ window.addEventListener("keydown", (e) => {
     tap(cursor);
   }
 });
+function applyScores(scores) {
+  if (!scores) return false;
+  synced = true;
+  lastSync = Date.now();
+  progress(scores);
+  if (!$("detail").hidden && currentKind) describe();
+  return true;
+}
 async function connect() {
   if (practice) {
     ticket = "local";
     return {};
   }
-  const { DiscordSDK } = await import("./sdk.js");
-  const client_id = document.documentElement.dataset.app;
-  const sdk = new DiscordSDK(client_id, { disableConsoleLogOverride: true });
+  if (earlySdkError) throw earlySdkError;
+  const sdk = earlySdk || new DiscordSDK(appId);
   await Promise.race([
     sdk.ready(),
     new Promise((_, reject) => setTimeout(() => reject(new Error("Discord did not connect.")), 8000)),
   ]);
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(AUTH_KEY) || "null");
+    if (saved?.instance === sdk.instanceId && saved.ticket && saved.access_token) {
+      ticket = saved.ticket;
+      const [ok, launched] = await Promise.all([
+        sdk.commands.authenticate({ access_token: saved.access_token }),
+        api("launch", { scores: true, open: true }),
+      ]);
+      if (ok) {
+        const hasScores = applyScores(launched.scores);
+        prefetchCalendar();
+        return { game: launched.game, ranked: launched.ranked, state: launched.state, hasScores };
+      }
+    }
+  } catch {
+    ticket = null;
+    try {
+      sessionStorage.removeItem(AUTH_KEY);
+    } catch {}
+  }
   const { code } = await sdk.commands.authorize({
-    client_id,
+    client_id: appId,
     response_type: "code",
     state: "",
     prompt: "none",
     scope: ["identify"],
   });
-  const auth = await api("auth", { code, instance: sdk.instanceId });
-  if (!(await sdk.commands.authenticate({ access_token: auth.access_token })))
-    throw new Error("Discord didn't authorize this session.");
+  const auth = await api("auth", { code, instance: sdk.instanceId, open: true });
   ticket = auth.ticket;
-  return "game" in auth ? { game: auth.game } : api("launch");
+  try {
+    sessionStorage.setItem(
+      AUTH_KEY,
+      JSON.stringify({ instance: sdk.instanceId, ticket: auth.ticket, access_token: auth.access_token }),
+    );
+  } catch {}
+  const authCheck = sdk.commands.authenticate({ access_token: auth.access_token }).then((ok) => {
+    if (!ok) throw new Error("Discord didn't authorize this session.");
+  });
+  if ("game" in auth) {
+    authCheck.catch(() => error(new Error("Reconnect to Discord to continue."), () => location.reload()));
+    const hasScores = applyScores(auth.scores);
+    prefetchCalendar();
+    return { game: auth.game, ranked: auth.ranked, state: auth.state, hasScores };
+  }
+  await authCheck;
+  const launched = await api("launch", { scores: true, open: true });
+  const hasScores = applyScores(launched.scores);
+  prefetchCalendar();
+  return { game: launched.game, ranked: launched.ranked, state: launched.state, hasScores };
+}
+async function launchGame(kind, ranked, state = null, hasScores = false) {
+  if (state && kind && games[kind]) return mountGame(state, kind, null, false);
+  if (kind === "five") return archiveMenu(kind);
+  if (!kind || !games[kind]) {
+    if (hasScores) {
+      prefetchCalendar();
+      return;
+    }
+    return home();
+  }
+  if (ranked) {
+    const a = snapshot?.attempts?.[kind];
+    if (hasScores && a && (a.status !== "started" || !a.resumable)) return details(kind);
+    return openGame(kind);
+  }
+  const view = page;
+  if (!hasScores) {
+    const snap = await refreshScores();
+    if (page !== view) return;
+    if (pacificPuzzle(snap, kind) && (!snap.attempts[kind] || snap.attempts[kind].resumable))
+      return openGame(kind);
+    return details(kind);
+  }
+  if (pacificPuzzle(snapshot, kind) && (!snapshot.attempts[kind] || snapshot.attempts[kind].resumable))
+    return openGame(kind);
+  return details(kind);
 }
 const connected = connect();
 connected
-  .then(({ game: kind }) => {
+  .then(({ game: kind, ranked, state, hasScores }) => {
+    if (practice) prefetchCalendar();
     if (page !== 0) return;
-    if (kind && games[kind]) openGame(kind);
-    else home();
+    return launchGame(kind, ranked, state, hasScores);
   })
   .catch(() => error(new Error("Open boredom inside Discord to sign in."), () => location.reload()));
 document.addEventListener("visibilitychange", async () => {
@@ -1482,8 +1911,9 @@ document.addEventListener("visibilitychange", async () => {
   }
   if (!ticket || practice) return;
   try {
-    const launch = await api("launch");
-    if ("game" in launch) launch.game ? openGame(launch.game) : home();
+    const launch = await api("launch", { scores: true, open: true });
+    const hasScores = applyScores(launch.scores);
+    if ("game" in launch) await launchGame(launch.game, launch.ranked, launch.state, hasScores);
   } catch {
     error(new Error("Reconnect to Discord to continue."), () => location.reload());
   }

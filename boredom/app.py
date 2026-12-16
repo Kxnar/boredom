@@ -726,6 +726,13 @@ class App:
                     g.note = ""
                     g.cell(action, button == 2)
                     if button == 0:
+                        if (
+                            g.kind == "patches"
+                            and g.pick == action
+                            and action in g.labels
+                            and g.labels[action][0] == 1
+                        ):
+                            g.box(action)
                         self.drag = action
             else:
                 self.key(action)

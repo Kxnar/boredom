@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .boards import TITLES
+from .boards import DISPLAY as TITLES
 
 INK = "#121418"
 CARD = "#1d2026"
@@ -39,23 +39,28 @@ def font(size, bold=False):
     return ImageFont.load_default(size=size)
 
 
-def logo(draw, game, x, y):
+def logo(draw, game, x, y, background=CARD, scale=1):
+    def point(i, j):
+        return x + i * scale, y + j * scale
+
     def circle(cx, cy, r, colour):
-        draw.ellipse((x + cx - r, y + cy - r, x + cx + r, y + cy + r), colour)
+        draw.ellipse((point(cx - r, cy - r), point(cx + r, cy + r)), colour)
 
     if game == "binary":
         circle(-21, -10, 15, GOLD)
         for j in range(8):
             a = j * pi / 4
             draw.line(
-                [(x - 21 + r * cos(a), y - 10 + r * sin(a)) for r in (21, 27)], GOLD, 4
+                [point(-21 + r * cos(a), -10 + r * sin(a)) for r in (21, 27)],
+                GOLD,
+                4 * scale,
             )
         circle(20, 10, 24, BLUE)
-        circle(30, 0, 21, CARD)
+        circle(30, 0, 21, background)
     elif game == "crowns":
         draw.polygon(
             [
-                (x + i, y + j)
+                point(i, j)
                 for i, j in (
                     (-40, -20),
                     (-19, -6),
@@ -68,28 +73,46 @@ def logo(draw, game, x, y):
             ],
             PURPLE,
         )
-        draw.rounded_rectangle((x - 30, y + 22, x + 30, y + 28), 2, PURPLE)
+        draw.rounded_rectangle((point(-30, 22), point(30, 28)), 2 * scale, PURPLE)
     elif game == "circuit":
         path = [
-            (x + i, y + j)
+            point(i, j)
             for i, j in ((-34, 25), (-34, -25), (0, -25), (0, 25), (34, 25), (34, -25))
         ]
-        draw.line(path, MINT, 8, joint="curve")
+        draw.line(path, MINT, 8 * scale, joint="curve")
         circle(-34, 25, 10, MINT)
         circle(34, -25, 10, MINT)
+    elif game == "trails":
+        draw.line(
+            [
+                point(a, b)
+                for a, b in [(-34, -25), (-17, 25), (0, -8), (17, 25), (34, -25)]
+            ],
+            "#65d0d2",
+            10 * scale,
+            joint="curve",
+        )
+    elif game == "ladder":
+        for offset in (-22, 22):
+            draw.line((point(offset, -34), point(offset, 34)), "#ff97b2", 9 * scale)
+        for offset in (-23, 0, 23):
+            draw.line((point(-22, offset), point(22, offset)), "#ff97b2", 8 * scale)
+    elif game == "link":
+        for size, colour in ((35, GOLD), (28, background), (16, GOLD), (9, background)):
+            circle(0, 0, size, colour)
     elif game == "patches":
         for left, t, r, b, c in [
             (-36, -36, 3, 3, ORANGE),
             (8, -36, 36, 36, GOLD),
             (-36, 8, 3, 36, "#ec8eaa"),
         ]:
-            draw.rounded_rectangle((x + left, y + t, x + r, y + b), 4, c)
+            draw.rounded_rectangle((point(left, t), point(r, b)), 4 * scale, c)
     else:
         count = 2 if game == "fusion" else 3
         step = 78 // count
         for i in range(count**2):
-            left = x - 39 + i % count * step
-            top = y - 39 + i // count * step
+            left = -39 + i % count * step
+            top = -39 + i // count * step
             label = ""
             if game == "fusion":
                 colour = (MINT, GOLD, ORANGE, "#404654")[i]
@@ -100,13 +123,15 @@ def logo(draw, game, x, y):
                 label = "16  2  35"[i]
                 colour = BLUE if label.strip() else "#414b61"
             draw.rounded_rectangle(
-                (left, top, left + step - 4, top + step - 4), 3, colour
+                (point(left, top), point(left + step - 4, top + step - 4)),
+                3 * scale,
+                colour,
             )
             draw.text(
-                (left + step // 2 - 2, top + step // 2 - 3),
+                point(left + step // 2 - 2, top + step // 2 - 3),
                 label,
                 INK,
-                font(20 if count == 2 else 15, True),
+                font((20 if count == 2 else 15) * scale, True),
                 anchor="mm",
             )
 
@@ -130,7 +155,7 @@ def render(day, wins, photos):
     )
     draw = ImageDraw.Draw(image)
     draw.text((22, 30), "BOREDOM", GOLD, font(21, True), anchor="lm")
-    draw.text((image.width - 22, 30), day + "  UTC", FAINT, font(19), anchor="rm")
+    draw.text((image.width - 22, 30), day + "  PT", FAINT, font(19), anchor="rm")
     mask = Image.new("L", (38, 38))
     ImageDraw.Draw(mask).ellipse((0, 0, 37, 37), 255)
     y = 60
@@ -188,6 +213,66 @@ def render(day, wins, photos):
                     anchor="rm",
                 )
         y += height + gap
+    stream = BytesIO()
+    image.save(stream, format="PNG")
+    stream.seek(0)
+    return stream
+
+
+@lru_cache
+def display_font(size):
+    try:
+        face = ImageFont.truetype("Rubik%5Bwght%5D.ttf", size)
+        face.set_variation_by_axes([700])
+        return face
+    except (OSError, ValueError):
+        return font(size, True)
+
+
+@lru_cache
+def result_background(game):
+    # Supersample the frame and game mark once per game.
+    image = Image.new("RGB", (2048, 1120), "#141414")
+    draw = ImageDraw.Draw(image)
+    panel = "#1b1b1c"
+    draw.rounded_rectangle((352, 376, 1695, 1039), 72, panel, "#373739", 4)
+    draw.line((1024, 540, 1024, 876), "#39393b", 4)
+    logo(draw, game, 1360, 640, panel, scale=4)
+    draw.text((1360, 906), TITLES[game], WHITE, display_font(80), anchor="mm")
+    return image.resize((1024, 560), Image.Resampling.LANCZOS)
+
+
+def paste_disc(image, source, x):
+    mask = Image.new("L", (464, 464))
+    ImageDraw.Draw(mask).ellipse((0, 0, 463, 463), 255)
+    image.paste(
+        source.resize((232, 232), Image.Resampling.LANCZOS),
+        (x - 116, 238),
+        mask.resize((232, 232), Image.Resampling.LANCZOS),
+    )
+
+
+def result_card(name, game, elapsed, won, photo):
+    """Only the heading and portrait vary between players of the same game."""
+    image = result_background(game).copy()
+    draw = ImageDraw.Draw(image)
+    result = score({"game": game, "elapsed_ms": elapsed}) if won else "Out of guesses"
+    draw.text(
+        (512, 95),
+        result,
+        "#8ff5b7" if won else GOLD,
+        display_font(104 if won else 70),
+        anchor="mm",
+    )
+    if photo:
+        try:
+            with Image.open(BytesIO(photo)) as avatar:
+                paste_disc(image, avatar.convert("RGB"), 344)
+        except (ValueError, OSError):
+            photo = None
+    if not photo:
+        draw.ellipse((228, 238, 459, 469), "#30323e")
+        draw.text((344, 354), name[0].upper(), WHITE, display_font(94), anchor="mm")
     stream = BytesIO()
     image.save(stream, format="PNG")
     stream.seek(0)
