@@ -36,7 +36,7 @@ const games = {
   patches: [
     "Patches",
     "Divide the grid into boxes",
-    "Drag or tap two corners. Each box needs one clue. The number gives its area, the outline shows whether it’s wide, tall or square. Tap a finished box to remove it.",
+    "Drag or tap two corners. Each box needs one clue. Match the area and shape when shown. A dot allows any box. Tap a finished box to remove it.",
   ],
   sudoku: [
     "Mini Sudoku",
@@ -46,7 +46,7 @@ const games = {
   fusion: [
     "Sumbreak",
     "Merge down to one",
-    "Tap two equal neighbours or drag one onto the other. They merge on the second tile. ×2 doubles a neighbour. Leave one tile.",
+    "Tap two equal neighbours or drag one onto the other. They merge on the second tile. An operator multiplies or adds to a neighbouring number. Leave one tile.",
   ],
   trails: [
     "Wend",
@@ -56,9 +56,9 @@ const games = {
   ladder: [
     "Crossclimb",
     "Build a word ladder",
-    "Solve the middle clues. Drag a word into position to reorder the ladder. Tap two words to swap them. When neighbours differ by one letter, solve the ends. Some archive clues are anagrams.",
+    "Solve the middle clues. Drag a word into position to reorder the ladder. Tap two words to swap them. When neighbours differ by one letter, solve the ends.",
   ],
-  link: ["Pinpoint", "Reveal the phrase", "Guess letters or the full category. You can miss eight times."],
+  link: ["Pinpoint", "Find the category", "Guess what the clues have in common. Each miss reveals another clue. You have five guesses."],
 };
 const tips = {
   binary: "Equal halves · No triples · = same · × opposite",
@@ -649,7 +649,7 @@ function renderWords() {
   if (game.kind === "link") {
     const guess = document.createElement("output");
     guess.id = "guess";
-    guess.setAttribute("aria-label", "Letter or category");
+    guess.setAttribute("aria-label", "Guess the category");
     $("controls").append(guess);
   }
   showGuess();
@@ -661,7 +661,7 @@ function renderWords() {
 
 function showGuess() {
   if (game.kind === "link") {
-    $("guess").textContent = word || "Letter or category";
+    $("guess").textContent = word || "Guess the category";
     $("guess").classList.toggle("empty", !word);
     return;
   }
@@ -1285,19 +1285,19 @@ function renderGrid() {
       }
       if (g.labels[i]) {
         const [area, shape] = g.labels[i];
-        cell.innerHTML = `<b class="${shape}">${area}</b>`;
-        cell.setAttribute("aria-label", coordinate(i) + " " + shape + " area " + area);
+        cell.innerHTML = `<b class="${shape}">${area ?? (shape ? "" : "●")}</b>`;
+        cell.setAttribute("aria-label", coordinate(i) + " " + (shape || "any shape") + " area " + (area ?? "any"));
       }
     }
     if (g.kind === "fusion") {
       if (!v) cell.classList.add("empty");
       else {
-        cell.textContent = v === -1 ? "×2" : v;
+        cell.textContent = ({ "-1": "×2", "-2": "×4", "-3": "+2" })[v] ?? v;
         cell.style.background = !prefs.colours
           ? "#d6dce2"
           : v < 0
             ? "#ffc45c"
-            : colors[Math.log2(v) % colors.length];
+            : colors[Math.floor(Math.log2(v)) % colors.length];
         cell.style.color = "#17181a";
         if (i === selected) cell.style.boxShadow = "inset 0 0 0 4px #fff";
       }

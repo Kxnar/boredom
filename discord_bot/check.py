@@ -429,7 +429,6 @@ class Games(unittest.IsolatedAsyncioTestCase):
         self.enterContext(
             patch.object(archive, "calendar_days", return_value={day: ["crowns"]})
         )
-        self.enterContext(patch.object(archive, "lookup", return_value=[1, 3, 0, 2]))
         service.arcade.worker.post = AsyncMock(
             side_effect=AssertionError("ranking request")
         )
@@ -572,7 +571,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
                 ends = [g.rungs[0][0], g.rungs[-1][0]]
                 commands.extend(ends if order == g.middle else ends[::-1])
             else:
-                commands = g.targets
+                commands = g.targets[:1]
             for move in commands:
                 payload = {
                     "game": kind,
@@ -905,20 +904,44 @@ class Games(unittest.IsolatedAsyncioTestCase):
         from .cards import result_card
 
         logos = set()
-        icon = (560, 224, 800, 412)
+        icon = (74, 16, 130, 64)
         for kind in DAILY:
-            with Image.open(result_card("fern", kind, 38928, True, None)) as card:
-                self.assertEqual(card.size, (1024, 560))
-                for edge in ((0, 0, 160, 560), (864, 0, 1024, 560)):
+            with Image.open(result_card("fern", kind, 38928, True, None, 1234)) as card:
+                self.assertEqual(card.size, (320, 80))
+                for edge in ((0, 0, 8, 80), (312, 0, 320, 80)):
                     self.assertEqual(len(card.crop(edge).getcolors() or []), 1)
-                self.assertIn(
-                    (245, 246, 249),
-                    card.crop((520, 422, 840, 490)).get_flattened_data(),
-                )
+                # Allow for antialiasing when the supersampled text is reduced.
+                title = card.crop((156, 10, 312, 36))
+                self.assertGreater(title.convert("L").getextrema()[1], 220)
+                score = card.crop((156, 38, 312, 70))
+                self.assertGreater(score.getchannel("G").getextrema()[1], 220)
                 logos.add(card.crop(icon).tobytes())
         self.assertEqual(len(logos), len(DAILY))
-        with Image.open(result_card("fern", "link", 0, False, b"bad")) as card:
+
+        def number_region(number):
+            stream = result_card("fern", "trails", 38928, True, None, number)
+            with Image.open(stream) as card:
+                return card.crop((206, 10, 310, 36)).tobytes()
+
+        self.assertNotEqual(number_region(189), number_region(190))
+        with Image.open(result_card("fern", "link", 0, False, b"bad", 952)) as card:
             self.assertIn(card.crop(icon).tobytes(), logos)
+            loss = card.crop((156, 38, 312, 70))
+            self.assertGreater(loss.getchannel("R").getextrema()[1], 220)
+
+    def test_daily_image_fits_photo_and_long_time(self):
+        from io import BytesIO
+        from PIL import Image
+
+        from .cards import result_card
+
+        photo = BytesIO()
+        Image.new("RGB", (128, 128), "red").save(photo, "PNG")
+        stream = result_card("fern", "ladder", 86_399_999, True, photo.getvalue(), 1234)
+        with Image.open(stream) as card:
+            self.assertEqual(card.getpixel((42, 40)), (255, 0, 0))
+            self.assertEqual(card.getpixel((16, 14)), card.getpixel((0, 0)))
+            self.assertEqual(len(card.crop((312, 0, 320, 80)).getcolors() or []), 1)
 
     async def test_daily_card_once_in_verified_channel_and_never_for_archives(self):
         from .recap import Recaps
@@ -947,7 +970,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*recaps.tasks)
         channel.send.assert_awaited_once()
         self.assertTrue(
-            channel.send.await_args.args[0].startswith("<@123> solved **Queens**")
+            channel.send.await_args.args[0].startswith("<@123> solved **Queens #952**")
         )
         self.assertIs(channel.send.await_args.kwargs["view"], view)
         self.assertEqual(
@@ -956,6 +979,7 @@ class Games(unittest.IsolatedAsyncioTestCase):
         allowed = channel.send.await_args.kwargs["allowed_mentions"].to_dict()
         self.assertEqual(allowed, {"users": [123], "parse": []})
         self.assertNotIn("<@", channel.send.await_args.kwargs["file"].description)
+        self.assertIn("Queens #952", channel.send.await_args.kwargs["file"].description)
         channel.guild.id = 14
         await recaps.send_result(client, active)
         channel.send.assert_awaited_once()

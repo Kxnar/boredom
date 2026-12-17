@@ -1,9 +1,8 @@
-"""Collect short answer facts from independent solution writeups, newest first."""
+"""Collect dated puzzles and their solutions, newest first."""
 
 import argparse
-import html
-import json
 import os
+import html
 import re
 import sqlite3
 import subprocess
@@ -14,7 +13,7 @@ from contextlib import closing
 from datetime import timedelta
 from itertools import pairwise
 
-from . import unscramble, wordle
+from . import crossclimb, recorded, unscramble, wordle
 from .archive import FIRST, TITLES, database, today
 
 # No verified entry for Crossclimb #13. Some indexes repeat #14 for
@@ -60,7 +59,9 @@ def parse(kind, day, source):
             2 <= len(words) <= 12
             and all(re.fullmatch("[A-Z0-9]{1,18}", w) for w in words)
         )
-        require(len(set(words)) == len(words))
+        require(
+            len(set(words)) == len(words) - (kind == "ladder" and words[0] == words[-1])
+        )
         if kind == "trails":
             require(sum(map(len, words)) <= 64)
         return words
@@ -150,6 +151,11 @@ def fetch(kind, day):
     slug = TITLES[kind].lower().replace(" ", "-")
     number = (day - FIRST[kind]).days + 1
     url = f"https://awa.games/linkedin-games/{slug}/{number}/"
+    if kind == "ladder" and day.isoformat() in crossclimb.CORRECTIONS:
+        slug = f"{month_name[day.month].lower()}-{day.day}-{day.year}"
+        return crossclimb.alternate(
+            day, unscramble.download(f"https://answers.today/crossclimb/{slug}")
+        )
     page = subprocess.check_output(
         [
             "curl",
@@ -164,14 +170,25 @@ def fetch(kind, day):
             url,
         ]
     )
-    return parse(kind, day, page.decode())
+    source = page.decode()
+    value = parse(kind, day, source)
+    puzzle = recorded.parse(kind, day, value, source)
+    if kind == "ladder":
+        order_page = unscramble.download(f"https://solve.wiki/crossclimb/{day}/")
+        puzzle["order"] = crossclimb.starting_order(day, value, order_page)
+    return puzzle
 
 
 def update(db, through, days=None):
     db.execute(
         "CREATE TABLE IF NOT EXISTS answers(day TEXT,kind TEXT,value TEXT NOT NULL, PRIMARY KEY(day,kind))"
     )
-    known = set(db.execute("SELECT day,kind FROM answers")) | UNAVAILABLE
+    recorded.prepare(db)
+    existing = db.execute("""
+        SELECT a.day, a.kind FROM answers a JOIN recorded_boards b USING(day, kind)
+        WHERE a.value=b.answers
+    """)
+    known = set(existing) | UNAVAILABLE
     start = min(FIRST.values())
     if days:
         start = max(start, through - timedelta(days=days - 1))
@@ -190,10 +207,7 @@ def update(db, through, days=None):
                     value = task.result()
                     network_errors = 0
                     with db:
-                        db.execute(
-                            "INSERT OR IGNORE INTO answers VALUES(?,?,?)",
-                            (*key, json.dumps(value)),
-                        )
+                        recorded.save(db, key[0], kind, value)
                     added += 1
                 except (ValueError, subprocess.CalledProcessError) as exc:
                     print(*key, type(exc).__name__, flush=True)

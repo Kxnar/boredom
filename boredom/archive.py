@@ -131,6 +131,7 @@ def confirmed(day):
         kind
         for (kind,) in read(
             """SELECT a.kind FROM answers a JOIN answer_refs r USING(day,kind)
+           JOIN recorded_boards b ON b.day=a.day AND b.kind=a.kind AND b.answers=a.value
            WHERE a.day=? AND a.value=r.checked_value ORDER BY a.kind""",
             (day,),
         )
@@ -151,7 +152,8 @@ def calendar_days():
             return {day: list(kinds) for day, kinds in cached.items()}
     days = {}
     for day, kind in read(
-        "SELECT day, kind FROM answers WHERE day < ? ORDER BY day",
+        """SELECT a.day, a.kind FROM answers a JOIN recorded_boards b USING(day,kind)
+           WHERE a.value=b.answers AND a.day < ? ORDER BY a.day""",
         (stamp,),
     ):
         days.setdefault(day, []).append(kind)
@@ -180,16 +182,13 @@ def lookup(day, kind):
         _sync_cache(key)
         if cache_id in _LOOKUP_CACHE:
             return _LOOKUP_CACHE[cache_id]
+    query = """SELECT b.puzzle FROM answers a JOIN recorded_boards b USING(day,kind)
+               WHERE a.day=? AND a.kind=? AND a.value=b.answers"""
     if day == stamp:
-        rows = read(
-            """SELECT a.value FROM answers a JOIN answer_refs r USING(day,kind)
-            WHERE a.day=? AND a.kind=? AND a.value=r.checked_value""",
-            (day, kind),
-        )
-        value = json.loads(rows[0][0]) if rows else None
-    else:
-        rows = read("SELECT value FROM answers WHERE day=? AND kind=?", (day, kind))
-        value = json.loads(rows[0][0]) if rows else None
+        query += """ AND EXISTS (SELECT 1 FROM answer_refs r WHERE r.day=a.day
+                    AND r.kind=a.kind AND r.checked_value=a.value)"""
+    rows = read(query, (day, kind))
+    value = json.loads(rows[0][0]) if rows else None
     with _CACHE_LOCK:
         if _CACHE_KEY == key:
             if len(_LOOKUP_CACHE) > 256:

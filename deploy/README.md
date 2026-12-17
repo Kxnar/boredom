@@ -60,17 +60,18 @@ a date, then a game. Use arrow keys to
 move, brackets to change months, braces to jump a year and Enter to
 select. Esc goes back. SSH and chat replays are unranked and restart when reopened.
 
-The archive stores solution data from AWA Games for each numbered
-LinkedIn puzzle, starting with each game's first release. The arcade
-creates its own clues and layouts from the answers. Crossclimb uses
-clues and row swaps, Pinpoint hides a phrase and Sumbreak uses Sumbreak tiles.
-User-supplied boards are playable on their Pacific date and stay in the
-archive. For 15 December 2026 these include Tango, Wend and an adapted
-Crossclimb with one supplied clue. The collector checks new answers
-against a second source. Discord ranks the supplied or confirmed puzzle
-for each Pacific date. Missing games stay pending. At midnight Pacific,
-the same puzzle becomes an unranked replay. SSH generates its own daily
-puzzles using UTC seeds and offers past puzzles separately.
+The collector reads dated starting positions and answers from AWA Games.
+Crossclimb also uses Solve.wiki for the starting order and Answers.Today
+for the complete puzzles on July 20 and October 19, 2025. Puzzle #13 has
+no verified entry. These are third-party transcripts. Run the collector
+once to backfill an older answer-only database. A puzzle appears only
+when its recorded board matches its stored answer, or when a supplied
+board exists. Supplied boards take priority on their Pacific date.
+
+Discord ranks supplied or independently confirmed puzzles. Missing games
+stay pending. At midnight Pacific, the same puzzle becomes an unranked
+replay. SSH generates its own daily puzzles using UTC seeds and offers
+past puzzles separately.
 
 The timer checks hourly, including after missed runs. It fetches only
 missing entries. A source outage or format change can leave gaps. Check
@@ -117,7 +118,7 @@ starts with fresh identities and scores unless you explicitly migrate both.
 | `/fusion`, `/sumbreak`, `/sum-break` | Sumbreak |
 | `/wend`, `/crossclimb`, `/pinpoint` | Activity-only daily puzzles. |
 | `/wordle` | Play Wordle immediately. Use Archive to change dates. Choose the boredom app if another app also offers `/wordle`. |
-| `/arcade archive` | Pick a past date and play an unranked remix in chat. |
+| `/arcade archive` | Pick a past date and play an unranked puzzle in chat. |
 | `/arcade menu` | Open the private game picker in chat without launching the Activity. |
 | `/arcade play` | Use the private chat controls even when Activities are enabled. |
 | `/arcade ssh` | Show your Discord username and the SSH command when hosted. |

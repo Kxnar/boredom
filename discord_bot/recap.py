@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -196,15 +196,18 @@ class Recaps:
             ).fetchone()
             photo = row[0] if row else None
             kind = active.game.kind
+            day = date.fromisoformat(active.request["day"])
+            number = (day - archive.FIRST[kind]).days + 1
+            title = f"{TITLES[kind]} #{number}"
             won = active.game.outcome == "won"
             name = active.alias
             verb = "solved" if won else "ran out of guesses on"
             elapsed = score({"game": kind, "elapsed_ms": active.elapsed})
-            text = f"<@{active.user_id}> {verb} **{TITLES[kind]}** in **{elapsed}**" + (
+            text = f"<@{active.user_id}> {verb} **{title}** in **{elapsed}**" + (
                 " 🎉" if won else ""
             )
             stream = await asyncio.to_thread(
-                result_card, name, kind, active.elapsed, won, photo
+                result_card, name, kind, active.elapsed, won, photo, number
             )
             kwargs = {
                 "view": client.play_games[kind],
@@ -219,7 +222,7 @@ class Recaps:
                 discord.File(
                     stream,
                     filename=f"daily-{kind}.png",
-                    description=f"{name} {verb} {TITLES[kind]} in {elapsed}",
+                    description=f"{name} {verb} {title} in {elapsed}",
                 )
             ) as upload:
                 try:

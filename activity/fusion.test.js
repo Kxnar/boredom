@@ -64,3 +64,12 @@ test("touch jitter stays a tap, quick drags use the release point, and cancel cl
   assert.equal(children[0].style.transform, "");
   assert.ok(children.every((tile) => tile.classes.size === 0));
 });
+
+test("archived operators work in either direction and need a number", () => {
+  const game = { size: 2, cells: [-2, 3, -3, 3] };
+  assert.ok(mergeError(game, 0, 2));
+  for (const [a, b, expected] of [[0, 1, 12], [1, 0, 12], [2, 3, 5], [3, 2, 5]]) {
+    assert.equal(mergeError(game, a, b), undefined);
+    assert.equal(merge(game, a, b).cells[b], expected);
+  }
+});

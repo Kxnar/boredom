@@ -49,8 +49,7 @@ def board(active, *, resume=False):
         "running": active.last_move is not None,
     }
     if active.replay and g.kind != "five":
-        supplied = g.kind in archive.BOARDS.get(g.day, {})
-        data["edition"] = ("Adapted clues" if g.kind == "ladder" else "Supplied board") if supplied else "Remix"
+        data["edition"] = "Archived puzzle"
     if g.kind in WORDS:
         data["prompt"] = g.prompt()
         if g.kind == "ladder":
@@ -534,7 +533,7 @@ class Activity:
                 word = next(w for w in game.words if w not in found)
                 return json({"hint": f"Look for {len(word)} letters starting with {word[:2]}."})
             if kind == "link":
-                letter = next(c for c in game.targets[0] if "A" <= c <= "Z" and c not in game.guesses)
+                letter = next((c for c in game.targets[-1] if "A" <= c <= "Z"), "")
                 return json({"hint": f"The category contains the letter {letter}."})
             return json(
                 {"hint": " ".join(await asyncio.to_thread(suggest, active.game))}
@@ -577,7 +576,7 @@ class Activity:
             )
         return json(payload, accept_gzip=accept_gzip)
 
-    def application(self):
+    def _assets(self):
         dist = ROOT / "dist"
         required = {name: dist / name for name in ("app.js", "style.css")}
         if not all(path.is_file() for path in required.values()):
@@ -610,7 +609,7 @@ class Activity:
         for font in dist.glob("*.woff2"):
             assets[font.name] = (font.read_bytes(), None, "font/woff2", "public, max-age=31536000, immutable")
 
-        html_template = (ROOT / "index.html").read_text().replace("__APP_ID__", self.app_id)
+        html_template = (ROOT / "index.html").read_text(encoding="utf-8").replace("__APP_ID__", self.app_id)
         html_template = html_template.replace(
             'href="./style.css"', f'href="./{hashed_names["style.css"]}"'
         ).replace(
@@ -630,17 +629,31 @@ class Activity:
         html_template = html_template.replace(
             "__OPTIONS__", jsonlib.dumps(fields, separators=(",", ":"))
         )
+        return assets, html_template
+
+    def application(self):
+        marker = ROOT / ".release"
+        version = marker.stat().st_mtime_ns if marker.exists() else None
+        assets, html_template = self._assets()
+        previous_assets = {}
         index_cache = {"key": None, "etag": None, "raw": None, "gz": None}
 
         async def index(request):
+            nonlocal version, assets, previous_assets, html_template
+            if marker.exists() and (stamp := marker.stat().st_mtime_ns) != version:
+                updated, html_template = self._assets()
+                previous_assets, assets, version = assets, updated, stamp
             today = archive.today().isoformat()
-            key = (today, archive.db_version())
+            key = (today, archive.db_version(), version)
             if index_cache["key"] != key:
                 today_info = {
                     "day": today,
                     "supplied": list(archive.BOARDS.get(today, {})),
                     "confirmed": await asyncio.to_thread(archive.confirmed, today),
                 }
+                # A new build may have arrived while confirmed() was running.
+                if key[-1] != version:
+                    return await index(request)
                 rendered = html_template.replace(
                     "__TODAY__", jsonlib.dumps(today_info, separators=(",", ":"))
                 ).encode("utf-8")
@@ -673,7 +686,8 @@ class Activity:
             )
 
         async def asset(request):
-            entry = assets.get(request.match_info["name"])
+            name = request.match_info["name"]
+            entry = assets.get(name) or previous_assets.get(name)
             if not entry:
                 raise web.HTTPNotFound()
             raw, gz, ctype, cache_control = entry

@@ -235,6 +235,8 @@ def patches(g):
     n = g.n
     covered = set().union(*g.pieces)
     labels = {i: v for i, v in g.labels.items() if i not in covered}
+    if any(area is None for area, _ in labels.values()):
+        return ("Start with a box near an edge.", "Which outlines can fit without covering another clue?")
     groups = [
         [b for b in group if b.isdisjoint(covered)]
         for group in p.patch_choices(labels, n)
@@ -374,7 +376,7 @@ def fusion(g):
         if len(live) == 1:
             return ()
         total = sum(v for v in board if v > 0)
-        if -1 not in board and total.bit_count() != 1:
+        if not hasattr(g, "day") and -1 not in board and total.bit_count() != 1:
             return None
         # Empty cells never refill, so split components can never meet.
         pending = [min(live)]
@@ -391,11 +393,11 @@ def fusion(g):
             for i in sorted(live)
             if source is None or source == i
             for j in adjacent[i]
-            if j in live and (board[i] == board[j] or -1 in (board[i], board[j]))
+            if j in live and p.merge_result(board[i], board[j]) is not None
         ]
         for i, j in sorted(moves, key=lambda m: order.get(m, n * n)):
             changed = list(board)
-            changed[j] = 2 * max(board[i], board[j])
+            changed[j] = p.merge_result(board[i], board[j])
             changed[i] = 0
             if search(tuple(changed)) is not None:
                 return i, j
@@ -414,11 +416,13 @@ def fusion(g):
     if g.pick is not None:
         return (
             "The source disappears. The destination stays.",
-            "Where could the doubled value find its match?",
+            "Where could the result find its match?",
         )
     live = [i for i, v in enumerate(g.board) if v]
     if len(live) == 2:
         return ("Only two tiles remain.", "Which rule lets these neighbours combine?")
+    if any(v < 0 for v in g.board) and hasattr(g, "day"):
+        return ("An operator needs a number next to it.", "Which result could match a nearby tile?")
     if -1 in g.board:
         return (
             "The final value must be a power of two.",

@@ -229,51 +229,54 @@ def display_font(size):
         return font(size, True)
 
 
-@lru_cache
-def result_background(game):
-    # Supersample the frame and game mark once per game.
-    image = Image.new("RGB", (2048, 1120), "#141414")
+def fitted_font(draw, text, size, width):
+    face = display_font(size)
+    length = draw.textlength(text, font=face)
+    return display_font(int(size * width / length)) if length > width else face
+
+
+@lru_cache(maxsize=18)
+def result_background(game, number):
+    # Draw at double size for smooth edges, then shrink the finished attachment.
+    image = Image.new("RGB", (640, 160), "#1b1b1c")
     draw = ImageDraw.Draw(image)
-    panel = "#1b1b1c"
-    draw.rounded_rectangle((352, 376, 1695, 1039), 72, panel, "#373739", 4)
-    draw.line((1024, 540, 1024, 876), "#39393b", 4)
-    logo(draw, game, 1360, 640, panel, scale=4)
-    draw.text((1360, 906), TITLES[game], WHITE, display_font(80), anchor="mm")
-    return image.resize((1024, 560), Image.Resampling.LANCZOS)
+    logo(draw, game, 204, 80, "#1b1b1c")
+    draw.line((276, 32, 276, 128), "#39393b", 2)
+    label = f"#{number}"
+    label_font = display_font(26)
+    title = TITLES[game]
+    face = fitted_font(draw, title, 32, 284 - draw.textlength(label, font=label_font))
+    draw.text((312, 50), title, WHITE, face, anchor="lm")
+    x = 324 + draw.textlength(title, font=face)
+    draw.text((x, 50), label, FAINT, label_font, anchor="lm")
+    return image
 
 
-def paste_disc(image, source, x):
-    mask = Image.new("L", (464, 464))
-    ImageDraw.Draw(mask).ellipse((0, 0, 463, 463), 255)
-    image.paste(
-        source.resize((232, 232), Image.Resampling.LANCZOS),
-        (x - 116, 238),
-        mask.resize((232, 232), Image.Resampling.LANCZOS),
-    )
-
-
-def result_card(name, game, elapsed, won, photo):
-    """Only the heading and portrait vary between players of the same game."""
-    image = result_background(game).copy()
+def result_card(name, game, elapsed, won, photo, number):
+    """Only the score and portrait vary between players of the same game."""
+    image = result_background(game, number).copy()
     draw = ImageDraw.Draw(image)
     result = score({"game": game, "elapsed_ms": elapsed}) if won else "Out of guesses"
-    draw.text(
-        (512, 95),
-        result,
-        "#8ff5b7" if won else GOLD,
-        display_font(104 if won else 70),
-        anchor="mm",
-    )
+    face = fitted_font(draw, result, 48 if won else 34, 296)
+    draw.text((312, 105), result, "#8ff5b7" if won else GOLD, face, anchor="lm")
+
+    portrait = (32, 28, 135, 131)
     if photo:
         try:
             with Image.open(BytesIO(photo)) as avatar:
-                paste_disc(image, avatar.convert("RGB"), 344)
+                mask = Image.new("L", (104, 104))
+                ImageDraw.Draw(mask).ellipse((0, 0, 103, 103), 255)
+                image.paste(
+                    avatar.convert("RGB").resize(mask.size, Image.Resampling.LANCZOS),
+                    portrait[:2],
+                    mask,
+                )
         except (ValueError, OSError):
             photo = None
     if not photo:
-        draw.ellipse((228, 238, 459, 469), "#30323e")
-        draw.text((344, 354), name[0].upper(), WHITE, display_font(94), anchor="mm")
+        draw.ellipse(portrait, "#30323e")
+        draw.text((84, 80), name[0].upper(), WHITE, display_font(46), anchor="mm")
     stream = BytesIO()
-    image.save(stream, format="PNG")
+    image.resize((320, 80), Image.Resampling.LANCZOS).save(stream, format="PNG")
     stream.seek(0)
     return stream

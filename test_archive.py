@@ -1,5 +1,6 @@
 """Archive tests use synthetic solutions and a temporary database."""
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -8,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from boredom import archive, collect, unscramble, wordle
+from boredom import archive, collect, crossclimb, recorded, unscramble, wordle
 from boredom.games import Game
 from boredom.hosted import HostedApp
 from boredom.puzzles import binary_search
@@ -20,16 +21,51 @@ DAY = "2026-12-07"
 
 
 def samples():
+    def grid(kind):
+        g = Game(kind, "sample")
+        return dict(
+            size=g.n,
+            answer=list(g.solution),
+            cells=g.board,
+            links=[[a, b, v] for (a, b), v in g.links.items()],
+        )
+
     return {
-        "crowns": [1, 3, 0, 2],
-        "binary": list(Game("binary", "sample").solution),
-        "sudoku": list(Game("sudoku", "sample").solution),
-        "fusion": [3, [[0, 1, 3], [1, 4, 5], [4, 5, 10]]],
-        "circuit": [0, 1, 2, 5, 4, 3, 6, 7, 8],
-        "patches": [3, [[0, 3], [1, 5], [6, 8]]],
-        "trails": ["BLUE", "PINK", "AMBER"],
-        "link": "River fish",
-        "ladder": ["110", "111", "101"],
+        "crowns": dict(
+            size=4,
+            answer=[1, 3, 0, 2],
+            regions=[0, 0, 0, 1, 0, 1, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3],
+        ),
+        "binary": grid("binary"),
+        "sudoku": grid("sudoku"),
+        "fusion": dict(
+            size=3,
+            answer=[3, [[0, 1, 4], [1, 4, 8], [4, 5, 16]]],
+            cells=[2, 2, 0, 0, 4, 8, 0, 0, 0],
+        ),
+        "circuit": dict(
+            size=3,
+            answer=[0, 1, 2, 5, 4, 3, 6, 7, 8],
+            numbers=[0, 4, 8],
+            walls=[[1, 4]],
+        ),
+        "patches": dict(
+            size=3, answer=[3, [[0, 2], [3, 8]]], labels=[[0, 3, ">"], [4, None, ">"]]
+        ),
+        "trails": dict(
+            size=4,
+            answer=["BLUE", "PINK", "AMBER"],
+            rows=["BLUE", "PINK", "AMBE", "···R"],
+            paths=[[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11, 15]],
+        ),
+        "link": dict(
+            size=5,
+            answer="River fish",
+            clues=["Pike", "Trout", "Carp", "Bass", "Salmon"],
+        ),
+        "ladder": crossclimb.board(
+            ["110", "111", "101"], ["Three ones"], "Outer numbers", ["111"]
+        ),
     }
 
 
@@ -54,6 +90,106 @@ class History(unittest.TestCase):
             ),
         ):
             self.assertEqual(collect.update(self.db, archive.today(), 2), 0)
+
+    def test_crossclimb_backfill_keeps_answers_and_rejects_stale_clues(self):
+        with self.db:
+            self.db.execute(
+                "DELETE FROM recorded_boards WHERE kind='ladder' AND day=?", (DAY,)
+            )
+        self.assertIsNone(archive.lookup(DAY, "ladder"))
+        with patch("boredom.collect.fetch", return_value=self.data["ladder"]) as fetch:
+            self.assertEqual(collect.update(self.db, archive.today(), 2), 0)
+            fetch.assert_called_once_with("ladder", date.fromisoformat(DAY))
+        game = open_game(DAY, "ladder")
+        self.assertEqual(game.ladder_clue(), "Three ones")
+        submit(game, "111")
+        self.assertEqual(game.ladder_clue(), "Outer numbers")
+        with self.db:
+            self.db.execute("UPDATE answers SET value='[]' WHERE kind='ladder'")
+        self.assertIsNone(archive.lookup(DAY, "ladder"))
+
+    def test_crossclimb_checks_transcript_and_repeated_ends(self):
+        words = ["SAME", "TAME", "TOME", "SOME", "SAME"]
+        day = date(2024, 9, 13)
+        data = dict(
+            name="Crossclimb",
+            date=str(day),
+            number=136,
+            answer=dict(words=words),
+            board=dict(
+                clues=["First", "Second", "Third"],
+                finalClue="<i>Repeat</i> / <em>Repeat</em>",
+            ),
+        )
+
+        def parse():
+            page = '<script type="application/json">' + json.dumps(data) + "</script>"
+            return recorded.parse("ladder", day, words, page)
+
+        self.assertEqual(parse()["rungs"][0], ["SAME", "Repeat"])
+        for key, bad in (
+            ("date", DAY),
+            ("number", 137),
+            ("answer", {"words": words[::-1]}),
+            ("board", {"clues": [], "finalClue": None}),
+        ):
+            with patch.dict(data, {key: bad}), self.assertRaises(ValueError):
+                parse()
+
+    def test_crossclimb_display_order_uses_dated_words(self):
+        page = (
+            '"datePublished":"2024-05-01T00:00:00Z" '
+            "The Crossclimb #1 solution sequence for May 1, 2024 is: Cold, Card, Cord, Ward, Warm."
+        )
+        words = ["COLD", "CORD", "CARD", "WARD", "WARM"]
+        day = date(2024, 5, 1)
+        self.assertEqual(crossclimb.starting_order(day, words, page), [2, 1, 3])
+        with self.assertRaises(ValueError):
+            crossclimb.starting_order(day, words, page.replace("Card", "Cats"))
+
+    def test_recorded_starts_and_constraints(self):
+        answer = [1, 2, 1, 2] * 4
+        board = dict(givens="S..M" + "." * 12, constraints=["0rx", "3d="])
+        solved = dict(cells="SMSM" * 4)
+        start = recorded.position("binary", 4, answer, board, solved)
+        self.assertEqual(start["links"], [[0, 1, False], [3, 7, True]])
+        self.assertEqual(start["cells"], [1, 0, 0, 2] + [0] * 12)
+        with self.assertRaises(ValueError):
+            recorded.position(
+                "binary", 4, answer, board | {"constraints": ["0r="]}, solved
+            )
+        path = self.data["circuit"]["answer"]
+        walls = dict(numbers=[0, 4, 8], wallsX=[3], wallsY=[])
+        with self.assertRaises(ValueError):
+            recorded.position("circuit", 3, path, walls, {})
+
+    def test_recorded_operators_and_optional_areas(self):
+        puzzle = dict(
+            size=3,
+            cells=[-2, 1, 0, 0, -3, 6, 0, 0, 0],
+            answer=[3, [[0, 1, 4], [1, 4, 6], [4, 5, 12]]],
+        )
+        game = Remix("fusion", DAY, puzzle)
+        finish(game)
+        self.assertEqual(game.board[5], 12)
+        self.assertEqual(game.outcome, "won")
+        game = open_game(DAY, "patches")
+        game.box(3)
+        game.box(6)
+        self.assertFalse(game.pieces)
+        finish(game)
+        self.assertEqual(game.outcome, "won")
+
+    def test_pinpoint_reveals_one_clue_and_accepts_shared_word(self):
+        game = Remix(
+            "link", DAY, self.data["link"] | {"answer": "Words that come after “open”"}
+        )
+        self.assertNotIn("Trout", str(game.prompt()))
+        game.guess("water")
+        self.assertIn("Trout", str(game.prompt()))
+        self.assertNotIn("Carp", str(game.prompt()))
+        game.guess("open")
+        self.assertEqual(game.outcome, "won")
 
     def test_historical_five_dates(self):
         text = "# header\nPLANT 2 06/21/21\nBERRY 1b 06/20/21@\nSMILE 1a 06/20/21\nLIVES 0 06/19/21"
@@ -134,12 +270,15 @@ class History(unittest.TestCase):
             self.db.execute("DELETE FROM answers WHERE kind='link' AND day=?", (DAY,))
         self.assertNotIn("link", archive.calendar_days()[DAY])
         with (
-            patch("boredom.collect.fetch", return_value="Test") as fetch,
+            patch(
+                "boredom.collect.fetch",
+                return_value=self.data["link"] | {"answer": "Test"},
+            ) as fetch,
             patch("boredom.collect.time.sleep"),
         ):
             collect.update(self.db, archive.today(), 2)
             fetch.assert_called_once_with("link", date.fromisoformat(DAY))
-        self.assertEqual(archive.lookup(DAY, "link"), "Test")
+        self.assertEqual(archive.lookup(DAY, "link")["answer"], "Test")
 
     def test_all_clients_can_use_the_same_solution(self):
         for kind, value in self.data.items():
@@ -147,10 +286,10 @@ class History(unittest.TestCase):
                 game = open_game(DAY, kind)
                 self.assertEqual(vars(game), vars(Remix(kind, DAY, value)))
                 if kind == "link":
-                    submit(game, value.lower())
+                    submit(game, value["answer"].lower())
                 elif kind == "ladder":
                     for i in (1, 0, 2):
-                        submit(game, value[i])
+                        submit(game, value["rungs"][i][0])
                 else:
                     finish(game)
                 self.assertEqual(game.outcome, "won")
@@ -198,11 +337,11 @@ class History(unittest.TestCase):
         submit(g, "i")
         submit(g, "i")
         self.assertEqual(g.guesses, ["I"])
-        self.assertIn("I", g.prompt()[0])
-        for letter in "abcdgjkl":
+        self.assertIn("Trout", g.prompt()[1])
+        for letter in "abcd":
             submit(g, letter)
         self.assertEqual(g.outcome, "lost")
-        self.assertEqual(g.prompt()[0], "RIVER FISH")
+        self.assertEqual(g.prompt()[-1], "RIVER FISH")
 
     def test_larger_binary_grid(self):
         solution = Game("binary", "sample", {"size": 8}).solution
@@ -216,7 +355,7 @@ class History(unittest.TestCase):
             archive.FIRST["binary"],
             "LinkedIn Tango 1 answer, 8 October 2024 an 8x8 grid " + rows + " End",
         )
-        g = Remix("binary", DAY, data)
+        g = Remix("binary", DAY, dict(size=8, answer=data, cells=[0] * 64, links=[]))
         self.assertEqual(g.n, 8)
         finish(g)
         self.assertEqual(g.outcome, "won")
@@ -234,7 +373,7 @@ class History(unittest.TestCase):
         for action in ("a", ("day", DAY), ("puzzle", 0)):
             self.assertIn(action, app.draw(52, 22).hits.values())
             app.mouse(action, 0, False)
-        self.assertIn("Remix", render(app, (52, 22)))
+        self.assertIn("Archive", render(app, (52, 22)))
         self.assertFalse(app.ranked)
         board = app.game.board.copy()
         finish(app.game)
@@ -249,7 +388,9 @@ class History(unittest.TestCase):
 
     def test_known_gap_does_not_duplicate_or_renumber(self):
         with (
-            patch("boredom.collect.fetch", return_value="test") as fetch,
+            patch(
+                "boredom.collect.fetch", side_effect=lambda kind, day: self.data[kind]
+            ) as fetch,
             patch("boredom.collect.time.sleep"),
         ):
             self.assertEqual(collect.update(self.db, date(2024, 5, 14), 2), 0)
@@ -276,7 +417,7 @@ class History(unittest.TestCase):
                 day,
                 "LinkedIn Crossclimb 1 answer, 1 May 2024 : Top to bottom: 110, 111, 101 . Clues: omitted",
             ),
-            self.data["ladder"],
+            ["110", "111", "101"],
         )
         self.assertEqual(
             collect.parse(

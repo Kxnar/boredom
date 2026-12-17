@@ -412,7 +412,7 @@ PATCH_OUTLINES = {">": "▭", "^": "▯", "=": "□", "": ""}
 
 def patch_label(clue):
     area, hint = clue
-    return str(area) + PATCH_OUTLINES[hint]
+    return (str(area) if area else "") + PATCH_OUTLINES[hint] or "•"
 
 
 def shape(cells, n):
@@ -438,6 +438,34 @@ def patches(rng, n=6):
         pieces.append(piece)
     clues = {rng.choice(sorted(p)): (len(p), shape(p, n)) for p in pieces}
     return clues, pieces
+
+
+# Negative IDs keep operation tiles distinct from ordinary numbers and holes.
+OPERATIONS = {-1: "×2", -2: "×4", -3: "+2"}
+
+
+def fusion_tile(text):
+    for key, label in OPERATIONS.items():
+        if text == label.replace("×", "x"):
+            return key
+    if text == "":
+        return 0
+    if not text.isdecimal() or int(text) <= 0:
+        raise ValueError("invalid tile")
+    return int(text)
+
+
+def merge_result(a, b):
+    if not a or not b or max(a, b) < 0:
+        return None
+    if a == b:
+        return 2 * a
+    op, value = min(a, b), max(a, b)
+    if op == -3:
+        return value + 2
+    if op in (-1, -2):
+        return value * (2 if op == -1 else 4)
+    return None
 
 
 def fusion(rng, n=4, hard=False):

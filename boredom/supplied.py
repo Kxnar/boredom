@@ -1,7 +1,5 @@
 """User-supplied starting boards, indexed by Pacific puzzle date."""
 
-# Only the first displayed clue was visible in the ladder screenshot.
-# Remaining clues are original, using the dated ladder's answer words.
 BOARDS = {
     "2026-12-15": {
         "binary": {
@@ -19,13 +17,19 @@ BOARDS = {
         },
         "ladder": {
             "rungs": (
-                ("SLIM", "Very small, as chances"),
-                ("SLAM", "Shut with a bang"),
-                ("SEAM", "Line where two pieces of fabric meet"),
-                ("SEAR", "Brown quickly over high heat"),
-                ("BEAR", "Endure, as a heavy burden"),
+                (
+                    "SLIM",
+                    "The top + bottom rows = Two words that can describe someone who is thin.",
+                ),
+                ("SLAM", "Shut, but certainly not gently"),
+                ("SEAM", "Line on a garment"),
+                ("SEAR", "Char to seal in the juices"),
+                ("BEAR", '"It\'s more than I can ___!" (overwhelmed phrase)'),
                 ("BEAN", 'Word following "coffee" or "kidney"'),
-                ("LEAN", "Tilt to one side"),
+                (
+                    "LEAN",
+                    "The top + bottom rows = Two words that can describe someone who is thin.",
+                ),
             ),
             "order": (5, 2, 4, 1, 3),
         },

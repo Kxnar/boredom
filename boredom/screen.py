@@ -4,7 +4,7 @@ from functools import lru_cache
 from math import isqrt
 
 from . import foot
-from .puzzles import feedback, neighbors, patch_label, rectangle, sudoku_peers
+from .puzzles import OPERATIONS, merge_result, feedback, neighbors, patch_label, rectangle, sudoku_peers
 
 PALETTES = {
     # canvas, tile, key, muted, bright, accent, success, error, focus, dim
@@ -466,9 +466,9 @@ class Canvas:
             elif kind == "fusion":
                 if v:
                     bg = (
-                        "a" if v == -1 else REGIONS[(v.bit_length() - 1) % len(REGIONS)]
+                        "a" if v < 0 else REGIONS[(v.bit_length() - 1) % len(REGIONS)]
                     )
-                    label = "×2" if v == -1 else str(v)
+                    label = OPERATIONS.get(v, str(v))
                     fg = "ink"
                     if not opts["colours"]:
                         bg, fg = "k", "f"
@@ -476,7 +476,7 @@ class Canvas:
                         opts["targets"]
                         and g.pick is not None
                         and i in neighbors(g.pick, n)
-                        and (g.board[g.pick] == v or -1 in (v, g.board[g.pick]))
+                        and merge_result(g.board[g.pick], v) is not None
                     ):
                         bg, fg = "a", "ink"
             elif kind == "patches":
@@ -676,7 +676,7 @@ class Canvas:
                 y,
                 "Pair equal neighbours"
                 if g.hard
-                else "Pair equal neighbours   ·   ×2 doubles",
+                else "Pair equal neighbours or use an operator",
                 "m",
             )
         else:

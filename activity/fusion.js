@@ -5,12 +5,15 @@ export function mergeError({ cells, size }, from, to) {
   const distance =
     Math.abs((from % size) - (to % size)) + Math.abs(Math.floor(from / size) - Math.floor(to / size));
   if (distance !== 1) return "Choose a neighbour";
-  if (a !== b && a !== -1 && b !== -1) return "Numbers must match";
+  if (a < 0 && b < 0) return "Choose a number";
+  if (a > 0 && b > 0 && a !== b) return "Numbers must match";
 }
 
 export function merge(game, from, to, warn) {
   const cells = game.cells.slice();
-  cells[to] = 2 * Math.max(cells[from], cells[to]);
+  const op = Math.min(cells[from], cells[to]);
+  const value = Math.max(cells[from], cells[to]);
+  cells[to] = op === -3 ? value + 2 : value * (op === -2 ? 4 : 2);
   cells[from] = 0;
   const finishing = cells.filter(Boolean).length === 1;
   const next = { cells, size: game.size };

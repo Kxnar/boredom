@@ -428,7 +428,7 @@ class Boredom(commands.Group, name="arcade", description="Daily puzzle tools"):
     async def menu(self, interaction: discord.Interaction):
         await self.send_menu(interaction)
 
-    @commands.command(description="Browse unranked puzzle remixes by date")
+    @commands.command(description="Browse unranked puzzles by date")
     async def archive(self, interaction: discord.Interaction):
         await show_archive(interaction, self.arcade)
 

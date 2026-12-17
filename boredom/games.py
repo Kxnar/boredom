@@ -27,7 +27,7 @@ GAMES = {
     "patches": (
         "Patchwork",
         "Cut the grid into boxes",
-        "Cover the board with non-overlapping rectangles.|Each needs exactly one clue giving its area.|Match the outline. ▭ wide, ▯ tall, □ square.|Choose opposite corners or drag across a box.|Select a finished box to remove it.",
+        "Cover the board with non-overlapping rectangles.|Each needs one clue. Match its area if shown.|Match the outline. ▭ wide, ▯ tall, □ square.|Choose opposite corners or drag across a box.|Select a finished box to remove it.",
     ),
     "sudoku": (
         "Mini Sudoku",
@@ -37,7 +37,7 @@ GAMES = {
     "fusion": (
         "Fusion",
         "Merge down to one",
-        "Combine two equal neighbours into their sum.|Select the source, then its destination. Or drag.|Only horizontal and vertical moves are legal.|×2 doubles any neighbour. Gaps stay empty.|Finish with one tile. Undo to escape a dead end.",
+        "Combine two equal neighbours into their sum.|Select the source, then its destination. Or drag.|Only horizontal and vertical moves are legal.|An operator acts on a number. Gaps stay empty.|Finish with one tile. Undo to escape a dead end.",
     ),
     "trails": (
         "Word Trails",
@@ -379,7 +379,7 @@ class Game:
             self.note = "Boxes cannot overlap"
         elif len(clues) != 1:
             self.note = "Include exactly one clue"
-        elif clues[0][0] != len(cells) or (
+        elif (clues[0][0] is not None and clues[0][0] != len(cells)) or (
             clues[0][1] and clues[0][1] != p.shape(cells, self.n)
         ):
             self.note = "Check the area and shape"
@@ -398,21 +398,18 @@ class Game:
         elif i not in p.neighbors(j, self.n):
             self.note = "Choose a neighbour"
             self.pick = i
-        elif self.board[i] != self.board[j] and -1 not in (
-            self.board[i],
-            self.board[j],
-        ):
+        elif (result := p.merge_result(self.board[i], self.board[j])) is None:
             self.note = "Numbers must match"
             self.pick = i
         else:
             self.remember()
-            self.board[i] = 2 * max(self.board[i], self.board[j])
+            self.board[i] = result
             self.board[j] = 0
             self.pick = None
             if sum(map(bool, self.board)) == 1:
                 self.finish("won", f"Fused to {self.board[i]}")
             elif self.options["dead"] and not any(
-                a and self.board[k] and (a == self.board[k] or -1 in (a, self.board[k]))
+                p.merge_result(a, self.board[k]) is not None
                 for h, a in enumerate(self.board)
                 for k in p.neighbors(h, self.n)
             ):

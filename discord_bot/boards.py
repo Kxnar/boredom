@@ -4,7 +4,7 @@ import re
 from datetime import timedelta
 
 from boredom import archive
-from boredom.puzzles import feedback, patch_label, square
+from boredom.puzzles import OPERATIONS, feedback, patch_label, square
 from boredom.remix import WORDS, open_game
 from boredom.settings import PUBLIC
 
@@ -18,9 +18,9 @@ HELP = {
     "binary": "Equal 1s and 2s per line. No triples. = same, × opposite, * fixed. Use A1=2 B1=1 or 0 to erase.",
     "crowns": "One crown (+) per letter, row and column. No touching. A1 places a crown, B2=x marks, C3=0 clears.",
     "circuit": "Cover every cell in checkpoint order. Avoid walls. @ is your head. Enter directions like RDDLU.",
-    "patches": "Match each number's area and outline (▭ wide, ▯ tall, □ square). Enter A1:B3 or A1 to remove.",
+    "patches": "One clue per box. Match any area and outline (▭ wide, ▯ tall, □ square). Enter A1:B3 or A1 to remove.",
     "sudoku": "Use 1–6 once per row, column and box. * fixed. Enter A1=4 C3=6 or 0 to erase.",
-    "fusion": "Merge matching neighbours or use ×2. Enter A1:B1 to move the first tile onto the second. Finish with one.",
+    "fusion": "Merge matching neighbours or use an operator. Enter A1:B1 to move the first tile onto the second. Finish with one.",
     "five": "Guess a five-letter word. 🟩 right spot · 🟨 wrong spot · ⬛ absent. Six guesses.",
 }
 
@@ -146,7 +146,7 @@ def grid(g):
                 return "@"
             return "•" if i in g.path else str(g.labels.get(i, "·"))
         if g.kind == "fusion":
-            return "×2" if v == -1 else str(v or "·")
+            return OPERATIONS.get(v, str(v or "·"))
         return (
             ("*" if i in g.fixed else "") + str(v or "·") + ("!" if i in errors else "")
         )
