@@ -188,7 +188,9 @@ export default {
       if (url.pathname.startsWith("/v1/")) return await api(request, url, env);
       if (url.pathname !== "/") return json({ error: "Not found" }, 404);
       if (request.method !== "GET") return json({ error: "GET required" }, 405);
-      return await leaderboard(url, env.DB, sshCommand(env), ctx);
+      const local = !env.SSH_HOST || ["localhost", "127.0.0.1"].includes(env.SSH_HOST);
+      const remote = !["localhost", "127.0.0.1"].includes(url.hostname);
+      return await leaderboard(url, env.DB, local && remote ? "" : sshCommand(env), ctx);
     } catch {
       return json({ error: "Scores unavailable" }, 503);
     }

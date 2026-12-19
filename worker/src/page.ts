@@ -80,7 +80,7 @@ function html(day: string, updated: string, command: string, category: Category,
   <style>${styles}</style>
 </head>
 <body>
-  <header><h1 aria-label="boredom">${logo}</h1><code>${escapeHTML(command)}</code></header>
+  <header><h1 aria-label="boredom">${logo}</h1>${command ? `<code>${escapeHTML(command)}</code>` : ""}</header>
   <main>
     <div class="meta"><h2>Daily leaderboard</h2><time datetime="${day}">${day} UTC</time></div>
     <nav aria-label="Leaderboards">${nav}</nav>

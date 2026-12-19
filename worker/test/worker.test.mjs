@@ -271,7 +271,9 @@ test("public HTML caches by date and category while private boards refresh immed
   assert.equal(home.headers.get("cache-control"), "public, max-age=60");
   const empty = await home.text();
   assert.match(empty, /No solves yet/);
-  assert.match(empty, /ssh -p 2222 localhost/);
+  assert.doesNotMatch(empty, /localhost/);
+  const local = await mf.dispatchFetch("http://localhost:8787/");
+  assert.match(await local.text(), /ssh -p 2222 localhost/);
   assert.match(empty, /2026-01-01 UTC/);
   assert.match(empty, /github.com\/Kxnar\/boredom/);
   for (const game of games) assert.ok(empty.includes(`href="/?game=${game}"`));

@@ -222,23 +222,27 @@ Use the IP directly or a DNS-only A record. Leave the primary admin key private.
 
 ## Worker and D1
 
-Skip this section for unranked hosting. From `worker/`, run `npm ci`,
-`npx wrangler login`, then `npx wrangler d1 create boredom`. Set the
-returned database ID on the existing `DB` binding in `wrangler.jsonc`.
-Set `vars` to e.g. `{"SSH_HOST":"203.0.113.42","SSH_PORT":"2222"}`
-with your real VM address. Generate an API secret with `openssl rand -hex 32`
-and keep a copy for the VM.
-Use a DNS-only hostname for SSH. The Worker can use its own workers.dev URL.
+For ranked hosting, run these commands from the repository root.
 
 ```sh
-npx wrangler d1 migrations apply boredom --remote
-npx wrangler deploy
-npx wrangler secret put API_SECRET
+npm ci --prefix worker
+(cd worker && npx wrangler login)
+./deploy/worker.sh
 ```
 
-Keep the same random API secret for the Go server. The Worker serves
-the public leaderboard at `/`. The four private POST routes require the
-bearer secret. Check that an unauthenticated POST to `/v1/session` fails.
+The first deployment creates a fresh `boredom-scores` D1 database and a
+private API secret. Subsequent deployments reuse `worker/wrangler.production.json`
+and `worker/.wrangler/production/secrets.json`. Back these up privately.
+The script applies pending migrations and deploys the leaderboard and API.
+Local scores and the Discord Activity stay separate.
+
+To play through the deployed API after building the arcade, run
+`BOREDOM_API_URL=https://your-worker.workers.dev ./deploy/cloud-ssh.sh`
+with the URL Wrangler printed. This starts SSH locally and keeps production
+identity and seed keys in `worker/.wrangler/production/`. For a public VM,
+use the same API secret there. Set SSH_HOST and SSH_PORT in the production
+config to the VM’s DNS-only hostname and port and redeploy. The public
+leaderboard hides localhost connection instructions.
 
 ## Linux VM
 
