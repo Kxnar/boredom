@@ -26,6 +26,19 @@ from .five import FiveArchive
 
 ROOT = Path(__file__).resolve().parent.parent / "activity"
 DISCORD = "https://discord.com/api/v10"
+# Entries expire by themselves. The caps stop a flood of logins, launches or
+# invites from growing the bot's memory before they do.
+LIMITS = {"sessions": 1000, "pending": 1000, "invites": 1000}
+# Discord's own proxy frames this page, so leave frame-ancestors to Discord.
+# Scripts, styles and fonts are local files, and portraits are data URLs.
+SECURITY = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'"
+    ),
+}
 _REAL_CALENDAR_DAYS = archive.calendar_days
 _REAL_WORDLE_DATES = wordle.dates
 
@@ -130,6 +143,10 @@ def json(data, status=200, *, accept_gzip=False):
     return web.Response(
         body=body, status=status, content_type="application/json", headers=headers
     )
+
+
+async def secure(request, response):
+    response.headers.update(SECURITY)
 
 
 class Activity:
@@ -276,6 +293,7 @@ class Activity:
         # LAUNCH_ACTIVITY has no custom payload. The callback identifies the
         # instance, and each participant may have requested a different game.
         self.expire()
+        self.make_room("pending", uid)
         self.pending[uid] = (time.monotonic() + 120, instance, str(channel), kind, ranked)
 
     def expire(self):
@@ -283,6 +301,21 @@ class Activity:
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
         self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
         self.invites = {k: v for k, v in self.invites.items() if v[0] > now}
+
+    def make_room(self, name, key):
+        """Evict the entries closest to expiry before adding one more."""
+        entries = getattr(self, name)
+        excess = len(entries) - (key in entries) - LIMITS[name] + 1
+        if excess <= 0:
+            return
+
+        def age(k):
+            v = entries[k]
+            # Logins that never proved they belong to this server go first.
+            return (v.confirmed, v.expires) if isinstance(v, Session) else v[0]
+
+        for k in sorted((k for k in entries if k != key), key=age)[:excess]:
+            del entries[k]
 
     async def discord(self, path, auth=None, form=None):
         async with self.arcade.worker.http.request(
@@ -320,6 +353,7 @@ class Activity:
         self.expire()
         ticket = secrets.token_urlsafe(32)
         uid = int(me["id"])
+        self.make_room("sessions", ticket)
         session = self.sessions[ticket] = Session(
             uid,
             instance,
@@ -522,6 +556,8 @@ class Activity:
         if action == "invite":
             if kind != "five" or not instance or not channel:
                 raise web.HTTPBadRequest()
+            self.expire()
+            self.make_room("invites", (channel, instance))
             self.invites[channel, instance] = (time.monotonic() + 1800, active.request["day"])
             return json({})
         if action == "hint":
@@ -700,6 +736,7 @@ class Activity:
             return web.Response(body=raw, headers=headers, content_type=ctype.split(";")[0], charset="utf-8")
 
         app = web.Application(client_max_size=8192)
+        app.on_response_prepare.append(secure)
         app.router.add_get("/", index)
         app.router.add_get("/{name}", asset)
         app.router.add_post("/api/{action}", self.api)

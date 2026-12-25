@@ -377,6 +377,109 @@ class Games(unittest.IsolatedAsyncioTestCase):
             service.sessions[first_ticket].expires = 0
             await post("scores", {}, first_ticket, 401)
 
+    async def test_activity_state_is_bounded(self):
+        from . import activity
+        from .activity import Session
+
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        self.enterContext(
+            patch.dict(activity.LIMITS, sessions=3, pending=3, invites=3)
+        )
+        clock = self.enterContext(patch("discord_bot.activity.time.monotonic"))
+        clock.return_value = 1000.0
+        for uid in range(5):
+            clock.return_value += 1
+            service.remember(uid, "i-1", 77, "binary")
+        self.assertEqual(list(service.pending), [2, 3, 4])
+        # Replacing an entry needs no room, so nobody else loses theirs.
+        service.remember(3, "i-2", 77, "crowns")
+        self.assertEqual(set(service.pending), {2, 3, 4})
+        clock.return_value += 121
+        service.remember(9, "i-1", 77, "binary")
+        self.assertEqual(list(service.pending), [9])
+
+        async def login(uid):
+            clock.return_value += 1
+            service.discord = AsyncMock(
+                side_effect=[
+                    {"access_token": "token"},
+                    {"id": str(uid), "username": "user" + str(uid)},
+                ]
+            )
+            reply = await service.login({"code": "mock", "instance": "i-1"})
+            return json.loads(reply.text)["ticket"]
+
+        with patch.object(service, "prewarm"):
+            member = await login(1)
+            service.sessions[member].confirmed = True
+            strangers = [await login(uid) for uid in range(2, 8)]
+            # Unconfirmed logins cannot push out a confirmed player.
+            self.assertEqual(list(service.sessions), [member, *strangers[-2:]])
+            for session in service.sessions.values():
+                session.confirmed = True
+            newest = await login(8)
+            self.assertEqual(list(service.sessions), [*strangers[-2:], newest])
+            clock.return_value += 3600
+            only = await login(9)
+            self.assertEqual(list(service.sessions), [only])
+
+        round_ = SimpleNamespace(
+            replay="r", revision=0, game=SimpleNamespace(kind="five"),
+            request={"day": "2021-06-19", "room": ""},
+        )
+        service.__dict__["five"] = SimpleNamespace()
+        service.arcade.rounds[1, "archive"] = round_
+        body = {"game": "five", "day": "2021-06-19", "replay": "r", "revision": 0}
+        with patch.object(service.arcade, "current", return_value=True):
+            for channel in range(70, 75):
+                clock.return_value += 1
+                round_.request["room"] = str(channel)
+                await service.play(1, "invite", body, channel=channel, instance="i-1")
+        self.assertEqual(list(service.invites), [(c, "i-1") for c in (72, 73, 74)])
+        self.assertIsInstance(service.sessions[only], Session)
+
+    async def test_activity_security_headers_and_malformed_bodies(self):
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        async with TestClient(TestServer(service.application())) as client:
+            index = await client.get("/")
+            page = await index.text()
+            etag = {"If-None-Match": index.headers["ETag"]}
+            script = page.split('src="./')[1].split('"')[0]
+            replies = [
+                index,
+                await client.get("/", headers=etag),
+                await client.get("/" + script),
+                await client.get("/missing.js"),
+                await client.post("/api/scores", json={}),
+                await client.get("/api/scores"),
+            ]
+            self.assertEqual([r.status for r in replies], [200, 304, 200, 404, 401, 405])
+            for reply in replies:
+                self.assertEqual(reply.headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(reply.headers["Referrer-Policy"], "no-referrer")
+                policy = reply.headers["Content-Security-Policy"]
+                self.assertIn("default-src 'self'", policy)
+                self.assertNotIn("unsafe", policy)
+                # Discord embeds the page in its own frame.
+                self.assertNotIn("frame-ancestors", policy)
+                self.assertNotIn("X-Frame-Options", reply.headers)
+            # default-src covers scripts and styles, so neither may be inline.
+            self.assertNotIn("<style", page)
+            self.assertNotIn(" style=", page)
+            for tag in page.split("<script")[1:]:
+                attributes = tag.split(">")[0]
+                self.assertTrue("src=" in attributes or 'type="application/json"' in attributes)
+
+            for body, status in [
+                (b"{", 400), (b"null", 400), (b"[]", 400), (b'"text"', 400),
+                (b"\xff\xfe", 400), (b"[" * 8000, 400), (b"9" * 8000, 400),
+                (b" " * 8193, 413),
+            ]:
+                reply = await client.post(
+                    "/api/auth", data=body, headers={"Content-Type": "application/json"}
+                )
+                self.assertEqual(reply.status, status, body[:20])
+
     async def test_activity_all_games(self):
         service = Activity(Arcade(Practice()), 1, 2, "secret", "bot")
         for kind in TITLES:
