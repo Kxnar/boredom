@@ -22,7 +22,9 @@ type gameServer struct {
 	python, archive string
 	rank            *ranking
 	slots           chan struct{}
-	inputTimeout    time.Duration
+	inputTimeout    time.Duration // without a keystroke
+	idleTimeout     time.Duration // without any SSH traffic
+	maxTimeout      time.Duration
 
 	mu       sync.Mutex
 	players  map[string]bool
@@ -71,7 +73,12 @@ func (g *gameServer) sessions(next ssh.Handler) ssh.Handler {
 	return func(s ssh.Session) {
 		var id string
 		if g.rank != nil {
-			id = g.rank.playerID(s.PublicKey().Marshal())
+			key := s.PublicKey()
+			if key == nil {
+				wish.Fatalln(s, "A public key is required.")
+				return
+			}
+			id = g.rank.playerID(key.Marshal())
 		}
 		if reason := g.acquire(id); reason != "" {
 			wish.Fatalln(s, reason)
@@ -147,7 +154,9 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 
 	ctx, cancel := context.WithCancel(s.Context())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.python, g.archive)
+	// Isolated mode ignores PYTHON* variables, the user's site-packages and
+	// the working directory, so only the archive and system Python are loaded.
+	cmd := exec.CommandContext(ctx, g.python, "-I", g.archive)
 	// Let Python restore terminal modes on idle expiry, then force a stuck
 	// process to exit. Wait always reaps it.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

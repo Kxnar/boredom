@@ -27,14 +27,25 @@ func main() {
 	archive := flag.String("archive", "../boredom.pyz", "path to the game archive")
 	hostKey := flag.String("host-key", "./host_ed25519", "persistent SSH private host key")
 	python := flag.String("python", "/usr/bin/python3", "Python interpreter")
+	debuggable := flag.Bool("debuggable", false, "let processes of the same user inspect this one, for profiling and load tests")
+	var limit limits
+	limit.register(flag.CommandLine)
 	flag.Parse()
 
+	if !*debuggable {
+		if err := protectSecrets(); err != nil {
+			log.Fatalf("protecting secrets: %v", err)
+		}
+	}
 	rank, err := newRanking()
 	if err != nil {
 		log.Fatal(err)
 	}
 	game, err := newGame(*python, *archive, rank)
 	if err != nil {
+		log.Fatal(err)
+	}
+	if err := game.configure(limit); err != nil {
 		log.Fatal(err)
 	}
 	srv, err := game.server(*listen, *hostKey)
@@ -47,6 +58,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	listener = limitListener(listener, limit)
 	log.Printf("boredom SSH listening on %s, host key %s", listener.Addr(),
 		gossh.FingerprintSHA256(srv.HostSigners[0].PublicKey()))
 	go func() {
@@ -79,11 +91,18 @@ func newGame(python, archive string, rank *ranking) (*gameServer, error) {
 	} else if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular archive", archive)
 	}
-	return &gameServer{
-		python: python, archive: archive, rank: rank,
-		slots: make(chan struct{}, 12), players: make(map[string]bool),
-		inputTimeout: 15 * time.Minute,
-	}, nil
+	g := &gameServer{python: python, archive: archive, rank: rank, players: make(map[string]bool)}
+	return g, g.configure(defaultLimits)
+}
+
+// configure must be called before the server starts.
+func (g *gameServer) configure(l limits) error {
+	if err := l.validate(); err != nil {
+		return err
+	}
+	g.slots = make(chan struct{}, l.sessions)
+	g.inputTimeout, g.idleTimeout, g.maxTimeout = l.idle, l.idle, l.max
+	return nil
 }
 
 func (g *gameServer) server(addr, path string) (*ssh.Server, error) {
@@ -94,8 +113,8 @@ func (g *gameServer) server(addr, path string) (*ssh.Server, error) {
 		wish.WithAddress(addr),
 		ssh.HostKeyFile(path),
 		wish.WithPublicKeyAuth(func(_ ssh.Context, key ssh.PublicKey) bool { return key != nil }),
-		wish.WithIdleTimeout(15*time.Minute),
-		wish.WithMaxTimeout(time.Hour),
+		wish.WithIdleTimeout(g.idleTimeout),
+		wish.WithMaxTimeout(g.maxTimeout),
 		wish.WithMiddleware(g.sessions, activeterm.Middleware()),
 	)
 	if err != nil {

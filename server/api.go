@@ -19,6 +19,17 @@ type ranking struct {
 	client                                         *http.Client
 }
 
+// Go keeps only two idle connections per host by default. Every player talks
+// to the same API, so over HTTP/1.1 anything beyond that reconnects each time.
+func apiTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 64
+	t.MaxIdleConnsPerHost = 64
+	t.IdleConnTimeout = 90 * time.Second
+	t.TLSHandshakeTimeout = 5 * time.Second
+	return t
+}
+
 func newRanking() (*ranking, error) {
 	base := os.Getenv("BOREDOM_API_URL")
 	if base == "" {
@@ -39,7 +50,8 @@ func newRanking() (*ranking, error) {
 		identitySecret: os.Getenv("BOREDOM_IDENTITY_SECRET"),
 		seedSecret:     os.Getenv("BOREDOM_SEED_SECRET"),
 		client: &http.Client{
-			Timeout: 3 * time.Second,
+			Timeout:   3 * time.Second,
+			Transport: apiTransport(),
 			// Never forward credentials or a player's request to a redirect target.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -129,6 +141,8 @@ func (r *ranking) post(ctx context.Context, path string, body, reply any) error 
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		// Go 1.26 only reuses a connection once its response has been read.
+		_, _ = io.CopyN(io.Discard, res.Body, 4<<10)
 		return workerStatus(res.StatusCode)
 	}
 	const limit = 128 << 10

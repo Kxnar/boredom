@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -56,7 +57,7 @@ const (
 
 type player struct {
 	outcome string
-	mode    string // Ranked or Practice, once a game is open
+	mode    string // how the opened game is scored
 	err     error
 
 	handshake, dashboard, login, game, quit time.Duration
@@ -233,13 +234,15 @@ func (o *options) play(n int, ready func(), release <-chan struct{}) (p player) 
 		if _, err := io.WriteString(keys, o.OpenGame); err != nil {
 			return fail(err)
 		}
-		const ranked, practice = "· Ranked ·", "· Practice ·"
-		mode, err := view.wait(o.Timeout, ranked, practice)
+		// Without a ranking service the server runs the offline game, whose
+		// footer shows the puzzle's seed instead of a mode.
+		modes := map[string]string{"· Ranked ·": "ranked", "· Practice ·": "practice", "# seed ·": "offline"}
+		seen, err := view.wait(o.Timeout, slices.Collect(maps.Keys(modes))...)
 		if err != nil {
 			return fail(err)
 		}
 		p.game = time.Since(pressed)
-		p.mode = strings.Trim(mode, "· ")
+		p.mode = modes[seen]
 	}
 
 	arrive()
@@ -448,7 +451,7 @@ func run(o options) (*report, error) {
 				if rep.Modes == nil {
 					rep.Modes = map[string]int{}
 				}
-				rep.Modes[strings.ToLower(p.mode)]++
+				rep.Modes[p.mode]++
 			}
 			if p.err != nil && !seen[p.err.Error()] && len(seen) < 8 {
 				seen[p.err.Error()] = true

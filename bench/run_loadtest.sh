@@ -149,8 +149,10 @@ for i in "${!builds[@]}"; do
     build=${builds[i]}
     mkdir "$build/homes"
     flags=()
-    # Older commits do not have the limit flags.
-    if ((${#limits[@]})) && "$build/boredom-ssh" -h 2>&1 | grep -q -- -max-sessions; then flags=("${limits[@]}"); fi
+    # Commits before the limit flags take none of these. Later ones hide their
+    # memory and descriptors from other processes unless asked not to.
+    help=$("$build/boredom-ssh" -h 2>&1 || :)
+    if [[ $help == *-max-sessions* ]]; then flags=(-debuggable "${limits[@]}"); fi
     TMPDIR="$build/homes" setsid "$build/boredom-ssh" -listen 127.0.0.1:0 -archive "$build/boredom.pyz" \
         -host-key "$build/host_ed25519" -python "$(command -v python3)" "${flags[@]}" \
         >"$tmp/ssh-$i.log" 2>&1 </dev/null &
