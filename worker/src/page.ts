@@ -93,7 +93,9 @@ function html(day: string, updated: string, command: string, category: Category,
 
 export async function leaderboard(url: URL, db: D1Database, command: string, ctx: ExecutionContext) {
   const game = url.searchParams.get("game") ?? "overall";
-  if (!Object.hasOwn(names, game)) return new Response("Unknown game", { status: 404 });
+  if (!Object.hasOwn(names, game)) {
+    return new Response("Unknown game", { status: 404, headers: { "X-Content-Type-Options": "nosniff" } });
+  }
   const category = game as Category;
   const now = new Date(Date.now());
   const iso = now.toISOString();

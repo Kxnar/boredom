@@ -22,15 +22,53 @@ const prefixes = [
   "iris", "jade", "kelp", "luna", "moss", "nova", "opal", "pixel",
 ];
 
-function authorized(request: Request, secret?: string) {
+// timingSafeEqual needs equal lengths. Compare digests so that a wrong length
+// takes the same path as a wrong value instead of returning early.
+async function authorized(request: Request, secret?: string) {
   if (!secret) return false;
-  const actual = encoder.encode(request.headers.get("authorization") ?? "");
-  const expected = encoder.encode(`Bearer ${secret}`);
-  return actual.length === expected.length && crypto.subtle.timingSafeEqual(actual, expected);
+  const [actual, expected] = await Promise.all(
+    [request.headers.get("authorization") ?? "", `Bearer ${secret}`]
+      .map(value => crypto.subtle.digest("SHA-256", encoder.encode(value))),
+  );
+  return crypto.subtle.timingSafeEqual(actual, expected);
+}
+
+// Real requests are under 1 KiB.
+const bodyLimit = 16 * 1024;
+
+// Content-Length is optional, so count the bytes as they arrive too.
+async function readBody(request: Request) {
+  if (Number(request.headers.get("content-length")) > bodyLimit) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > bodyLimit) return null; // Leaving the loop cancels the stream.
+    chunks.push(chunk);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
+function parseObject(data: Uint8Array): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(data));
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
 }
 
 function json(body: unknown, status = 200) {
-  return Response.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
+  return Response.json(body, {
+    status, headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
+  });
 }
 
 async function register(db: D1Database, player: string, now: number, scope: string, username: string | null) {
@@ -52,6 +90,7 @@ async function register(db: D1Database, player: string, now: number, scope: stri
   throw new Error("Alias unavailable");
 }
 
+// Comparing with real dates also rejects impossible ones such as 2026-02-30.
 function validDay(day: string, now: number) {
   const today = new Date(now).toISOString().slice(0, 10);
   return day === today || (now % (24 * hour) < hour &&
@@ -77,7 +116,7 @@ async function api(request: Request, url: URL, env: Env) {
   if (url.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
     return json({ error: "HTTPS required" }, 403);
   }
-  if (!authorized(request, env.API_SECRET)) return json({ error: "Unauthorized" }, 401);
+  if (!await authorized(request, env.API_SECRET)) return json({ error: "Unauthorized" }, 401);
   const path = url.pathname;
   if (!["/v1/session", "/v1/recap", "/v1/compare", "/v1/attempts/start", "/v1/attempts/finish"].includes(path)) {
     return json({ error: "Unknown endpoint" }, 404);
@@ -87,22 +126,25 @@ async function api(request: Request, url: URL, env: Env) {
     return json({ error: "JSON required" }, 415);
   }
 
-  const body = await request.json<Record<string, unknown>>().catch(() => null);
-  const { player_id: player, day, game, attempt_id: id, puzzle_version: version } = body ?? {};
+  const data = await readBody(request);
+  if (!data) return json({ error: "Request too large" }, 413);
+  const body = parseObject(data);
+  if (!body) return json({ error: "JSON object required" }, 400);
+  const { player_id: player, day, game, attempt_id: id, puzzle_version: version } = body;
   const now = Date.now();
-  const scope = body?.scope === undefined ? "ssh" : body.scope;
+  const scope = body.scope === undefined ? "ssh" : body.scope;
   if (typeof scope !== "string" || (scope !== "ssh" && !/^discord:[0-9a-f]{64}$/.test(scope))) {
     return json({ error: "Invalid scope" }, 400);
   }
   const discord = scope !== "ssh";
-  const username = discord ? body?.username : null;
+  const username = discord ? body.username : null;
   const cutoff = discord ? Date.parse(discordDay(now)) : now - hour;
   if (path === "/v1/recap") {
     if (!discord) return json({ error: "A Discord server is required" }, 400);
     return json(await recap(env.DB, scope, now));
   }
   if (path === "/v1/compare") {
-    const { first, second } = body ?? {};
+    const { first, second } = body;
     if (typeof first !== "string" || typeof second !== "string" || first === second ||
         ![first, second].every(s => (discord ? /^[a-z0-9_.]{1,32}$/ : /^[a-z]+-[0-9a-f]{4,62}$/).test(s))) {
       return json({ error: "Two distinct aliases required" }, 400);
@@ -115,7 +157,7 @@ async function api(request: Request, url: URL, env: Env) {
     `).bind(today, scope, first, second).all();
     return json({ day: today, wins: results });
   }
-  if (!body || typeof player !== "string" || !/^[a-f0-9]{64}$/.test(player) ||
+  if (typeof player !== "string" || !/^[a-f0-9]{64}$/.test(player) ||
       typeof day !== "string" || (discord ? day !== discordDay(now) : !validDay(day, now))) {
     return json({ error: "Invalid session" }, 400);
   }

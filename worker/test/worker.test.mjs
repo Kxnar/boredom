@@ -41,6 +41,7 @@ async function setup(t, { now = midnight + hour, secret = "test-only", host = "l
     const json = await response.json();
     assert.equal(response.status, expected, `${route} returned ${JSON.stringify(json)}`);
     assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     return json;
   }
   return { db, get, mf, post };
@@ -372,4 +373,81 @@ test("recap is yesterday only, isolated by server, with shared ranks and an unbr
   assert.equal(result.day, "2025-12-31");
   assert.deepEqual(result.wins.map(w => [w.username, w.rank]), [["alice", 1], ["bob", 1]]);
   assert.equal((await post("recap", {scope: users[2].scope})).streak, 1);
+});
+
+test("authorization rejects near misses of every length and accepts only the exact header", async t => {
+  const { mf } = await setup(t);
+  const status = async authorization => (await mf.dispatchFetch(origin + "/v1/session", {
+    method: "POST", headers: { ...headers, authorization }, body: JSON.stringify(session),
+  })).status;
+  for (const wrong of ["Bearer", "Bearer t", "Bearer test-onl", "Bearer test-onlx", "Bearer test-onlyy",
+    "Bearer test-only test-only", "bearer test-only", "test-only", "Bearer " + "x".repeat(4000)]) {
+    assert.equal(await status(wrong), 401, wrong.slice(0, 40));
+  }
+  assert.equal(await status("Bearer test-only"), 200);
+});
+
+test("bodies over 16 KiB are refused before parsing, with or without a length", async t => {
+  const { db, mf, post } = await setup(t);
+  const limit = 16 * 1024;
+  const padded = size => {
+    const body = JSON.stringify(session);
+    return body + " ".repeat(size - body.length);
+  };
+  const send = (body, extra = {}) => mf.dispatchFetch(origin + "/v1/session", { method: "POST", headers, body, ...extra });
+  assert.equal((await send(padded(limit))).status, 200);
+  for (const body of [padded(limit + 1), "{".repeat(limit + 1), padded(1024 * 1024)]) {
+    const response = await send(body);
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: "Request too large" });
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  // A chunked request carries no Content-Length to check.
+  const stream = size => new ReadableStream({
+    start(controller) {
+      const bytes = new TextEncoder().encode(padded(size));
+      for (let i = 0; i < bytes.length; i += 4096) controller.enqueue(bytes.slice(i, i + 4096));
+      controller.close();
+    },
+  });
+  assert.equal((await send(stream(limit), { duplex: "half" })).status, 200);
+  assert.equal((await send(stream(limit + 1), { duplex: "half" })).status, 413);
+  // The limit counts bytes, not characters.
+  await post("session", { ...session, note: "é".repeat(limit / 2) }, 413);
+  // Without the secret, the body is never read.
+  assert.equal((await send(padded(limit + 1), { headers: { ...headers, authorization: "" } })).status, 401);
+  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM players").first("n"), 1);
+});
+
+test("every private route requires a JSON object", async t => {
+  const { mf } = await setup(t);
+  for (const route of ["session", "recap", "compare", "attempts/start", "attempts/finish"]) {
+    for (const body of ["null", "[]", "[{}]", "1", "true", '"text"', "", "{", "{} {}", Buffer.from([0x7b, 0xff, 0x7d])]) {
+      const response = await mf.dispatchFetch(`${origin}/v1/${route}`, { method: "POST", headers, body });
+      assert.equal(response.status, 400, `${route} accepted ${body}`);
+      assert.deepEqual(await response.json(), { error: "JSON object required" });
+    }
+  }
+});
+
+test("impossible and malformed dates are never accepted, even just after they would occur", async t => {
+  // Date.parse rolls 2026-02-30 over to 2 March, which must not make it valid.
+  const { post } = await setup(t, { now: Date.parse("2026-03-02T00:30Z") });
+  const scope = "discord:" + "1".repeat(64);
+  await post("session", { ...session, day: "2026-03-01" });
+  await post("session", { ...session, day: "2026-03-02" });
+  for (const bad of ["2026-02-30", "2026-02-29", "2026-13-01", "2026-3-2", "2026-03-02 ", "2026-03-02T00:00Z", "", null, 20260302]) {
+    await post("session", { ...session, day: bad }, 400);
+    await post("session", { ...session, scope, username: "alice", day: bad }, 400);
+    await post("attempts/start", { ...start(), day: bad }, 400);
+    await post("attempts/finish", { ...start(), ...win, day: bad }, 400);
+  }
+});
+
+test("error responses cannot be sniffed as another type", async t => {
+  const { get, mf } = await setup(t);
+  const replies = [await get("/missing"), await get("/?game=toString"), await get("/v1/missing"), await get("/"),
+    await mf.dispatchFetch(origin + "/", { method: "POST" }), await mf.dispatchFetch(origin + "/v1/session", { headers })];
+  assert.deepEqual(replies.map(r => r.status), [404, 404, 401, 200, 405, 405]);
+  for (const reply of replies) assert.equal(reply.headers.get("x-content-type-options"), "nosniff");
 });
