@@ -19,12 +19,15 @@ Usage: bench/run_loadtest.sh [options]
   --ref REV               build the SSH server and game from another commit.
                           Repeat to compare several builds, alternating between
                           them at every level.
+  --unit-limits           run the server under deploy/boredom.service's MemoryMax
+                          and TasksMax, in a transient user scope, and report
+                          what the kernel charged to it
   --unranked              skip the Worker and run without rankings
   --out FILE              write a JSON report
 USAGE
 }
 
-levels="1 4 8 12 16" sessions=48 game=7 sources=1 flood=0 ranked=1 out=
+levels="1 4 8 12 16" sessions=48 game=7 sources=1 flood=0 ranked=1 unit=0 out=
 refs=() limits=()
 while (($#)); do
     case $1 in
@@ -35,6 +38,7 @@ while (($#)); do
         --source-ips) sources=$2; shift 2 ;;
         --flood) flood=$2; shift 2 ;;
         --ref) refs+=("$2"); shift 2 ;;
+        --unit-limits) unit=1; shift ;;
         --unranked) ranked=0; shift ;;
         --out) out=$(realpath -m "$2"); shift 2 ;;
         -h | --help) usage; exit ;;
@@ -153,7 +157,14 @@ for i in "${!builds[@]}"; do
     # memory and descriptors from other processes unless asked not to.
     help=$("$build/boredom-ssh" -h 2>&1 || :)
     if [[ $help == *-max-sessions* ]]; then flags=(-debuggable "${limits[@]}"); fi
-    TMPDIR="$build/homes" setsid "$build/boredom-ssh" -listen 127.0.0.1:0 -archive "$build/boredom.pyz" \
+    # With --scope, systemd-run sets up the cgroup and then becomes the server.
+    scope=()
+    if ((unit)); then
+        scope=(systemd-run --user --scope --quiet --collect)
+        while IFS= read -r setting; do scope+=(-p "$setting"); done \
+            < <(grep -E '^(MemoryMax|TasksMax)=' "$root/deploy/boredom.service")
+    fi
+    TMPDIR="$build/homes" setsid "${scope[@]}" "$build/boredom-ssh" -listen 127.0.0.1:0 -archive "$build/boredom.pyz" \
         -host-key "$build/host_ed25519" -python "$(command -v python3)" "${flags[@]}" \
         >"$tmp/ssh-$i.log" 2>&1 </dev/null &
     servers+=($!)
@@ -179,11 +190,22 @@ for level in $levels; do
         "$tmp/sshload" -addr "${addrs[i]}" -server-pid "${servers[i]}" -concurrency "$level" \
             -rounds "$rounds" -open-game "$game" -source-ips "$sources" -flood "$flood" -json >"$file" || status=1
         left=$(find "${builds[i]}/homes" -mindepth 1 | wc -l)
-        python3 - "$file" "${refs[i]}" "$left" <<'PY'
+        group=
+        if ((unit)); then group=/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/${servers[i]}/cgroup"); fi
+        python3 - "$file" "${refs[i]}" "$left" "$group" <<'PY'
 import json, sys
-path, ref, left = sys.argv[1:]
+path, ref, left, group = sys.argv[1:]
 r = json.load(open(path))
 r = {"build": ref, "leftover_home_entries": int(left), **r}
+if group:
+    read = lambda name: open(f"{group}/{name}").read().strip()
+    # Peaks cover every level so far, so run levels in increasing order.
+    r["cgroup"] = {
+        "memory_peak_mib": int(read("memory.peak")) / 2**20, "memory_after_mib": int(read("memory.current")) / 2**20,
+        "memory_max_mib": int(read("memory.max")) / 2**20,
+        "tasks_peak": int(read("pids.peak")), "tasks_max": int(read("pids.max")),
+        "oom_kills": int(dict(l.split() for l in read("memory.events").splitlines())["oom_kill"]),
+    }
 json.dump(r, open(path, "w"))
 lat, o = r["latency_ms"], r["outcomes"]
 cell = lambda k: f'{lat[k]["p50"]:7.0f}/{lat[k]["p95"]:<6.0f}' if k in lat else "      -       "
@@ -194,6 +216,9 @@ print(f'{ref[:12]:12} C={r["options"]["concurrency"]:<3}'
       f' | peak RSS {peak["total"]["rss_mib"]:6.1f} PSS {peak["total"]["pss_mib"]:6.1f} MiB,'
       f' {peak["server_fds"]["total"]} FDs, {peak["tasks"]} tasks'
       f' | leaked {r["leaked_fds"]} FDs, {r["leaked_processes"]} processes, {left} home files')
+if c := r.get("cgroup"):
+    print(f'  cgroup: memory peak {c["memory_peak_mib"]:.1f} of {c["memory_max_mib"]:.0f} MiB,'
+          f' tasks peak {c["tasks_peak"]} of {c["tasks_max"]}, {c["oom_kills"]} OOM kills')
 if f := r.get("flood"):
     print(f'  flood: {f["opened"]} opened, {f["held_without_authenticating"]} held;'
           f' player during: {f["player_during_flood"]}, after: {f["player_after_flood"]}')
