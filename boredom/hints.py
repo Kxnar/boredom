@@ -26,7 +26,7 @@ def binary(g):
                 "What does it tell you about the blank?",
             )
     moves = next(p.binary_deductions(g.board, g.links), {})
-    for k, line in enumerate(p.lines(n)):
+    for k, line in enumerate(p._lines(n)):
         values = [g.board[i] for i in line]
         if not any(i in moves for i in line):
             continue
@@ -65,13 +65,7 @@ def sudoku(g):
             f"Compare row {row(i // n)} with column {col(i % n)}.",
             "Include the box. Which digit is still missing?",
         )
-    h = isqrt(n)
-    w = n // h
-    units = p.lines(n) + [
-        [r * n + c for r in range(a, a + h) for c in range(b, b + w)]
-        for a in range(0, n, h)
-        for b in range(0, n, w)
-    ]
+    _, _, _, _, _, units = p._sudoku_meta(n)
     for k, unit in enumerate(units):
         name = (
             f"row {row(k)}"
@@ -292,14 +286,25 @@ class SearchLimit(Exception):
 def circuit(g):
     # The stored path is a witness only when the current path is its prefix.
     n = g.n
-    edges = [
-        {j for j in p.neighbors(i, n) if p.edge(i, j) not in g.walls}
-        for i in range(n * n)
-    ]
+    nn = n * n
+    nbrs = p._neighbors_table(n)
+    walls = g.walls
+    edges_mask = [0] * nn
+    for i in range(nn):
+        mask = 0
+        for j in nbrs[i]:
+            if p.edge(i, j) not in walls:
+                mask |= 1 << j
+        edges_mask[i] = mask
     end = g.solution[-1]
-    left = frozenset(range(n * n)) - set(g.path)
+    end_bit = 1 << end
+    path_mask = 0
+    for i in g.path:
+        path_mask |= 1 << i
+    left_mask = ((1 << nn) - 1) ^ path_mask
     tip = g.path[-1]
-    need = 1 + sum(i in g.labels for i in g.path)
+    labels = g.labels
+    need = 1 + sum(i in labels for i in g.path)
     if g.path != g.solution[: len(g.path)]:
         seen = set()
 
@@ -312,44 +317,69 @@ def circuit(g):
             if state in seen:
                 return None
             seen.add(state)
-            choices = edges[i] & remaining
+            choices = edges_mask[i] & remaining
             # A non-terminal square with just one remaining neighbour
             # needs the current endpoint as its other neighbour.
-            for k in remaining:
-                degree = len(edges[k] & remaining)
-                if degree < 2 and k != end:
-                    choices.intersection_update((k,))
+            m = remaining ^ (remaining & end_bit)
+            while m:
+                lb = m & -m
+                k = lb.bit_length() - 1
+                m ^= lb
+                if (edges_mask[k] & remaining).bit_count() < 2:
+                    choices &= lb
                     if not choices:
                         return None
-            for j in sorted(choices, key=lambda j: len(edges[j] & remaining)):
-                if g.labels.get(j, need) != need or (j == end and len(remaining) > 1):
+            opts = []
+            cm = choices
+            while cm:
+                lb = cm & -cm
+                j = lb.bit_length() - 1
+                cm ^= lb
+                opts.append(((edges_mask[j] & remaining).bit_count(), j, lb))
+            opts.sort()
+            rem_many = bool(remaining & (remaining - 1))
+            for _, j, lb in opts:
+                if labels.get(j, need) != need or (j == end and rem_many):
                     continue
-                if extend(j, remaining - {j}, need + (j in g.labels)) is not None:
+                if extend(j, remaining ^ lb, need + (j in labels)) is not None:
                     return True
             return None
 
-        if not extend(tip, left, need):
+        if not extend(tip, left_mask, need):
             return (
                 "This route cannot finish. Try undo.",
                 "Where did the path cut off an exit?",
             )
-    legal = [
-        j
-        for j in edges[tip] & left
-        if g.labels.get(j, need) == need and (j != end or len(left) == 1)
-    ]
-    if len(legal) == 1:
+    legal_count = 0
+    rem_many = bool(left_mask & (left_mask - 1))
+    cm = edges_mask[tip] & left_mask
+    while cm:
+        lb = cm & -cm
+        j = lb.bit_length() - 1
+        cm ^= lb
+        if labels.get(j, need) == need and (j != end or not rem_many):
+            legal_count += 1
+    if legal_count == 1:
         return (
             "Count the exits from the tip of your path.",
             "Which respect the walls and checkpoint order?",
         )
-    if any(len(edges[j] & left) == 1 for j in left if j != end):
-        return (
-            "Look for a pocket with just one exit.",
-            "Can you leave it for later and still get out?",
-        )
-    for i in sorted(left - edges[tip] - {end}):
-        if len(edges[i] & left) == 2:
+    m = left_mask ^ (left_mask & end_bit)
+    while m:
+        lb = m & -m
+        j = lb.bit_length() - 1
+        m ^= lb
+        if (edges_mask[j] & left_mask).bit_count() == 1:
+            return (
+                "Look for a pocket with just one exit.",
+                "Can you leave it for later and still get out?",
+            )
+    m = left_mask & ~edges_mask[tip] & ~end_bit
+    while m:
+        lb = m & -m
+        i = lb.bit_length() - 1
+        m ^= lb
+        if (edges_mask[i] & left_mask).bit_count() == 2:
             return (
                 f"Count the two open sides at {square(i, n)}.",
                 "The path must enter and leave. Can either close?",
@@ -362,7 +392,7 @@ def circuit(g):
 
 def fusion(g):
     n = g.n
-    adjacent = [tuple(p.neighbors(i, n)) for i in range(n * n)]
+    adjacent = p._neighbors_table(n)
     order = {move: i for i, move in enumerate(g.solution)}
     seen = set()
 
@@ -444,13 +474,14 @@ def trails(g):
     # Equal letters can have multiple paths. Keep a route only if all
     # remaining words still fit without reusing a square.
     n = g.n
+    nbrs = p._neighbors_table(n)
     used = set().union(*g.found)
 
     def routes(word, path):
         if len(path) == n:
             yield path
             return
-        for i in p.neighbors(path[-1], n) if path else range(n * n):
+        for i in nbrs[path[-1]] if path else range(n * n):
             if i not in used and i not in path and g.board[i] == word[len(path)]:
                 yield from routes(word, path + [i])
 
@@ -478,7 +509,7 @@ def trails(g):
                         "Which endings leave room for the other words?",
                     )
                 if any(
-                    sum(j not in used for j in p.neighbors(i, n)) == 1
+                    sum(j not in used for j in nbrs[i]) == 1
                     for i in range(n * n)
                     if i not in used
                 ):
