@@ -3,7 +3,6 @@
 from functools import lru_cache
 from math import isqrt
 
-from . import foot
 from .puzzles import OPERATIONS, merge_result, feedback, neighbors, patch_label, rectangle, sudoku_peers
 
 PALETTES = {
@@ -14,6 +13,19 @@ PALETTES = {
     "Plum": "18131e 2a2136 372a45 bfb1d0 fff4ff f7add6 a4dfca ff927e 553966 9a81ab",
     "Daylight": "faf7ef e8e4d9 dddbd1 4b5162 1b2430 ffbd43 78ce91 b32c41 d2ccbb 6b7080",
 }
+PALETTE_COLORS = {
+    name: {
+        **dict(zip("btkmfagrsd", spec.split())),
+        "ink": "101318",
+        "white": "ffffff",
+    }
+    for name, spec in PALETTES.items()
+}
+
+
+@lru_cache(maxsize=256)
+def _rgb(h):
+    return f"{int(h[0:2], 16)};{int(h[2:4], 16)};{int(h[4:6], 16)}"
 STYLES = ("Text", "Pixel art")
 SYMBOLS = {
     "Sky": ("☀", "☾", "♛"),
@@ -128,8 +140,7 @@ class Canvas:
         self.symbol = symbol
         self.style = style
         self.glyphs = SYMBOLS[symbol]
-        self.colors = dict(zip("btkmfagrsd", PALETTES[theme].split()))
-        self.colors.update(ink="101318", white="ffffff")
+        self.colors = PALETTE_COLORS[theme]
         self.rows = [[(" ", "m", "b", False)] * w for _ in range(h)]
         self.hits = {}
 
@@ -166,10 +177,6 @@ class Canvas:
             x += 3
 
     def ansi(self, last=None):
-        def rgb(c):
-            h = self.colors.get(c, c)
-            return ";".join(str(int(h[i : i + 2], 16)) for i in (0, 2, 4))
-
         same = last and (self.w, self.h, self.theme, self.cell) == (
             last.w,
             last.h,
@@ -185,6 +192,8 @@ class Canvas:
                     _, y, h = key
                     dirty.update(range(y, y + h))
 
+        colors = self.colors
+        sgr = {}
         out = []
         style = None
         for y, row in enumerate(self.rows):
@@ -192,11 +201,18 @@ class Canvas:
                 continue
             out.append(f"\033[{y + 1};1H")
             for char, fg, bg, bold in row:
-                if style != (fg, bg, bold):
-                    style = fg, bg, bold
-                    out.append(
-                        f"\033[0;{1 if bold else 22};38;2;{rgb(fg)};48;2;{rgb(bg)}m"
-                    )
+                cur = (fg, bg, bold)
+                if style != cur:
+                    style = cur
+                    seq = sgr.get(cur)
+                    if seq is None:
+                        seq = (
+                            f"\033[0;{1 if bold else 22};"
+                            f"38;2;{_rgb(colors.get(fg, fg))};"
+                            f"48;2;{_rgb(colors.get(bg, bg))}m"
+                        )
+                        sgr[cur] = seq
+                    out.append(seq)
                 out.append(char)
         for (x, y, h), graphic in self.graphics.items():
             if any(row in dirty for row in range(y, y + h)):
@@ -324,6 +340,8 @@ class Canvas:
         fixed=False,
         pixel=False,
     ):
+        from . import foot
+
         width, height = self.cell
         accent = self.colors[
             "white"
@@ -601,6 +619,8 @@ class Canvas:
             cx = x + (dx // 2 if b == a + 1 else 0)
             cy = y + (0 if b == a + 1 else dy // 2)
             if self.cell and half_h:
+                from . import foot
+
                 self.graphics[cx - 1, cy, 1] = foot.tile(
                     3 * self.cell[0],
                     self.cell[1],

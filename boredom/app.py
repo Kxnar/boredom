@@ -1,14 +1,9 @@
 import json
 import os
-import secrets
-import shutil
-import subprocess
-from datetime import date
 from pathlib import Path
 
 from . import settings as prefs
 from .games import DIRS, GAMES, VIM, Game
-from .hints import suggest
 from .screen import LOGO, PALETTES, STYLES, SYMBOLS, Canvas
 
 CONFIG = (
@@ -25,7 +20,7 @@ OPTIONS = (
 
 
 def fresh():
-    return secrets.token_hex(4)
+    return os.urandom(4).hex()
 
 
 class App:
@@ -302,6 +297,8 @@ class App:
         if g.kind == "link" and g.guesses and not g.note:
             s.center(s.h - 4, f"Last guess   ·   {g.guesses[-1]}", "d")
         if g.kind == "five":
+            from datetime import date
+
             mode = (
                 "Hard"
                 if g.hard
@@ -490,21 +487,27 @@ class App:
             s.center(s.h - 4, self.message, "g")
 
     def copy(self):
-        if shutil.which("wl-copy") and os.getenv("WAYLAND_DISPLAY"):
-            try:
-                subprocess.run(
-                    ["wl-copy", self.command],
-                    check=True,
-                    timeout=2,
-                    stderr=subprocess.DEVNULL,
-                )
-                self.message = "Copied"
-                return
-            except (OSError, subprocess.SubprocessError):
-                pass
+        if os.getenv("WAYLAND_DISPLAY"):
+            import shutil
+            import subprocess
+
+            if shutil.which("wl-copy"):
+                try:
+                    subprocess.run(
+                        ["wl-copy", self.command],
+                        check=True,
+                        timeout=2,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.message = "Copied"
+                    return
+                except (OSError, subprocess.SubprocessError):
+                    pass
         self.message = "Hold Shift and select the command to copy"
 
     def hint(self):
+        from .hints import suggest
+
         g = self.game
         g.note = "\n".join(suggest(g))
         self.modal = None
@@ -557,6 +560,8 @@ class App:
             elif k == "enter" and self.edit:
                 self.change(self.edit, shared=True)
             elif k == "daily":
+                from datetime import date
+
                 self.change(date.today().isoformat())
             elif k == "new":
                 self.change(fresh())
@@ -648,8 +653,12 @@ class App:
             elif k in ("n", "d"):
                 if k == "n" and self.games:
                     self.show("new")
+                elif k == "n":
+                    self.change(fresh())
                 else:
-                    self.change(fresh() if k == "n" else date.today().isoformat())
+                    from datetime import date
+
+                    self.change(date.today().isoformat())
             elif len(k) == 1 and k in "123456789"[:len(KINDS)]:
                 self.open(KINDS[int(k) - 1])
         elif k in ("i", "hint") and not g.done:
