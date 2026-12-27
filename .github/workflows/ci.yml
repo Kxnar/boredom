@@ -12,6 +12,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Cache prepared word lists
+        uses: actions/cache@v4
+        with: &word-lists
+          path: |
+            boredom/data/answers.txt
+            boredom/data/extra_answers.txt
+            boredom/data/wordle-*.txt
+          key: words-${{ hashFiles('fetch_words.py', 'boredom/word_pins.py', 'boredom/data/dictionary.txt', 'boredom/data/extra_words.txt') }}
       - name: Fetch word lists
         run: python3 fetch_words.py
       - name: Run Python unit tests
@@ -93,6 +101,9 @@ jobs:
         run: npm ci --prefix activity && npm run build --prefix activity
       - name: Install bot dependencies
         run: pip install -r discord_bot/requirements.txt
+      - name: Cache prepared word lists
+        uses: actions/cache@v4
+        with: *word-lists
       - name: Fetch word lists
         run: python3 fetch_words.py
       - name: Run Discord bot tests
