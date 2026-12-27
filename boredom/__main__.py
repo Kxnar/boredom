@@ -1,4 +1,3 @@
-import argparse
 import json
 import os
 import re
@@ -6,14 +5,7 @@ import select
 import signal
 import sys
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
 from time import monotonic
-
-from .app import App, fresh
-from .foot import terminal_size
-from .games import ALIASES, GAMES
-from .settings import PUBLIC, SIZES
 
 KEYS = {
     3: "quit",
@@ -43,6 +35,21 @@ class KeyEvent:
     key: str
     phase: int  # 1 press, 2 repeat, 3 release
     caps_lock: bool = False
+
+
+def terminal_size(fd):
+    if os.getenv("TERM", "").startswith("foot") and not os.getenv("TMUX"):
+        from .foot import terminal_size as foot_terminal_size
+
+        return foot_terminal_size(fd)
+    import fcntl
+    import struct
+    import termios
+
+    rows, cols, _, _ = struct.unpack(
+        "HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8))
+    )
+    return cols, rows, None
 
 
 def caps_led(paths):
@@ -178,9 +185,12 @@ def run(app, control=None):
     old = termios.tcgetattr(fd)
     screen = None
     # Local LEDs also update while idle and in terminals sending plain bytes.
-    leds = [] if control or os.getenv("SSH_CONNECTION") else list(
-        Path("/sys/class/leds").glob("*::capslock/brightness")
-    )
+    if control or os.getenv("SSH_CONNECTION"):
+        leds = []
+    else:
+        from pathlib import Path
+
+        leds = list(Path("/sys/class/leds").glob("*::capslock/brightness"))
     reported_caps = False
     buf = bytearray()
     inputs = [fd, control.fd] if control else [fd]
@@ -268,6 +278,29 @@ def run(app, control=None):
 
 
 def main():
+    if (
+        len(sys.argv) == 2
+        and sys.argv[1] == "--hosted"
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    ):
+        from .hosted import HostedApp
+
+        try:
+            control = Control(3)
+            run(HostedApp(control.send), control)
+        except KeyboardInterrupt:
+            pass
+        except (EOFError, OSError, ValueError, KeyError, TypeError):
+            sys.stderr.write("Hosted session disconnected.\n")
+            raise SystemExit(1)
+        return
+
+    import argparse
+
+    from .games import ALIASES, GAMES
+    from .settings import PUBLIC, SIZES
+
     parser = argparse.ArgumentParser(
         prog="boredom", description=f"{len(PUBLIC)} offline puzzles. One shared seed."
     )
@@ -324,13 +357,14 @@ def main():
         kind = ALIASES.get(kind, kind)
         if kind not in PUBLIC:
             parser.error("unknown game. Use boredom --list")
-    seed = (
-        date.today().isoformat()
-        if args.daily
-        else args.seed
-        if args.seed is not None
-        else fresh()
-    )
+    from .app import App, fresh
+
+    if args.daily:
+        from datetime import date
+
+        seed = date.today().isoformat()
+    else:
+        seed = args.seed if args.seed is not None else fresh()
     if args.size is not None and (not kind or args.size not in SIZES[kind]):
         parser.error("specify a game and a valid size from boredom --list")
     if args.attempts and kind != "five":

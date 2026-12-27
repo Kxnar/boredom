@@ -1,13 +1,7 @@
 """SSH-only date picker and unranked play, isolated from the daily session."""
 
-import calendar
-from datetime import date, timedelta
-from textwrap import wrap
-
-from . import archive
 from .app import App
 from .games import GAMES
-from .remix import WORDS, Remix
 
 
 class ArchiveApp(App):
@@ -22,13 +16,15 @@ class ArchiveApp(App):
             self.running = False
         elif self.modal == "archive":
             self.archive_key(k)
-        elif isinstance(self.game, Remix):
+        elif getattr(self.game, "is_remix", False):
             g = self.game
             shortcuts = not g.typing or g.done
             if k in ("esc", "Q") or k == "q" and shortcuts or g.done and k == "enter":
                 self.game = self.drag = None
                 self.modal = "archive"
             elif k == "reset" or k == "r" and shortcuts:
+                from .remix import Remix
+
                 self.rules = False
                 self.game = Remix(g.kind, g.day, self.puzzle)
                 self.drag = None
@@ -44,6 +40,8 @@ class ArchiveApp(App):
                 else:
                     g.key(k)
         elif not self.modal and not self.game and k == "a":
+            from . import archive
+
             self.dates = archive.calendar_days()
             self.dates.pop(archive.today().isoformat(), None)
             if self.dates and self.selected_day not in self.dates:
@@ -54,6 +52,8 @@ class ArchiveApp(App):
             super().key(k)
 
     def choices(self):
+        from . import archive
+
         return [
             kind for kind in archive.TITLES if kind in self.dates[self.selected_day]
         ]
@@ -80,6 +80,9 @@ class ArchiveApp(App):
             elif k not in ("enter", " "):
                 return
             try:
+                from . import archive
+                from .remix import Remix
+
                 kind = kinds[self.pick_index]
                 self.puzzle = archive.lookup(self.selected_day, kind)
                 if self.puzzle is None:
@@ -106,6 +109,8 @@ class ArchiveApp(App):
                 "j": 7,
             }.get(k)
             if delta:
+                from datetime import date, timedelta
+
                 target = date.fromisoformat(self.selected_day) + timedelta(days=delta)
                 self.selected_day = min(
                     self.dates, key=lambda d: abs((date.fromisoformat(d) - target).days)
@@ -129,8 +134,12 @@ class ArchiveApp(App):
             s.center(s.cy, "No past puzzles stored yet.", "m")
             s.bar(y + 19, [("Esc", "home", "esc")])
             return
+        from datetime import date
+
         day = date.fromisoformat(self.selected_day)
         if self.picking:
+            from . import archive
+
             s.center(y + 3, day.strftime("%A, %d %B %Y"), "f", bold=True)
             for i, kind in enumerate(self.choices()):
                 label = {
@@ -148,6 +157,8 @@ class ArchiveApp(App):
             s.center(y + 16, self.message, "r")
             s.bar(y + 19, [("Enter", "play", "enter"), ("Esc", "calendar", "esc")])
             return
+        import calendar
+
         s.center(y + 3, day.strftime("%B %Y"), "f", bold=True)
         s.center(y + 5, " Mo   Tu   We   Th   Fr   Sa   Su ", "m")
         for row, week in enumerate(calendar.monthcalendar(day.year, day.month)):
@@ -181,8 +192,11 @@ class ArchiveApp(App):
 
     def play(self, s):
         g = self.game
-        if not isinstance(g, Remix):
+        if not getattr(g, "is_remix", False):
             return super().play(s)
+        from . import archive
+        from .remix import WORDS
+
         if self.rules:
             rules = "Trace the hidden words with arrows and Space.|Move horizontally or vertically. Skip blank cells.|Undo to trim a path or recover a word."
             lines = (
@@ -193,6 +207,8 @@ class ArchiveApp(App):
             s.bar(s.h - 2, [("?", "back", "?")])
             return
         if g.typing:
+            from textwrap import wrap
+
             s.center(1, WORDS[g.kind], "a")
             lines = [line for row in g.prompt() for line in wrap(row, s.w - 4)]
             for i, line in enumerate(lines):

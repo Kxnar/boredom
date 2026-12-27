@@ -276,14 +276,27 @@ class Arcade:
             }
         return copied
 
+    SESSION_CACHE_LIMIT = 1000
+
     def _cache_session(self, uid, day, snap):
         if not isinstance(snap, dict) or "attempts" not in snap:
             return
+        now = time.monotonic()
         if self._sessions:
             self._sessions = {
-                k: v for k, v in self._sessions.items() if k[1] == day
+                k: v
+                for k, v in self._sessions.items()
+                if k[1] == day and now - v[1] < 300
             }
-        self._sessions[(uid, day)] = (self._copy_snap(snap), time.monotonic())
+        key = (uid, day)
+        excess = len(self._sessions) - (key in self._sessions) - self.SESSION_CACHE_LIMIT + 1
+        if excess > 0:
+            for old in sorted(
+                (k for k in self._sessions if k != key),
+                key=lambda k: self._sessions[k][1],
+            )[:excess]:
+                del self._sessions[old]
+        self._sessions[key] = (self._copy_snap(snap), now)
 
     def cached_session(self, uid, day):
         entry = self._sessions.get((uid, day))

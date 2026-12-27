@@ -43,7 +43,7 @@ RULE_HELP = {
     "trails": "Hard favours more turns and shared letters.",
     "ladder": "Hard masks vowels in the end clues.",
     "five": "Hard requires using previous hits.",
-    "link": "Hard hides the length of the link.",
+    "link": "Hard keeps the same clues and letter count as Easy.",
 }
 
 

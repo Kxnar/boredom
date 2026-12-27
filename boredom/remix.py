@@ -41,6 +41,8 @@ def keyboard_text(text):
 
 
 class Remix(Game):
+    is_remix = True
+
     def __init__(self, kind, day, value):
         n = value.get("size") or len(value["rungs" if kind == "ladder" else "rows"])
         self._setup(kind, day, {"size": n, "timer": True})

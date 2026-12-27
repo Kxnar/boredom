@@ -138,10 +138,28 @@ func (r *ranking) serve(ctx context.Context, playerID string, control net.Conn) 
 	return errors.Join(writeErr, readErr)
 }
 
+// A game event is under 200 bytes. This only stops a broken or hostile child
+// from growing the server's memory by never sending a newline.
+const maxControlLine = 256 << 10
+
+func readLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(line)+len(part) > maxControlLine {
+			return nil, errors.New("oversized hosted game event")
+		}
+		line = append(line, part...)
+		if err != bufio.ErrBufferFull {
+			return line, err
+		}
+	}
+}
+
 func readControl(r io.Reader, events chan<- controlEvent) error {
 	reader := bufio.NewReader(r)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readLine(reader)
 		if err == io.EOF && len(line) == 0 {
 			return nil
 		}

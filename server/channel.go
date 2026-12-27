@@ -12,6 +12,23 @@ import (
 type shellChannel struct {
 	gossh.NewChannel
 	windows chan ssh.Window
+	done    chan struct{} // closed once nothing reads the session's requests
+}
+
+// Account for channels independently of game slots.
+const maxChannels = 8
+
+type channelCountKey struct{}
+
+func addChannels(ctx ssh.Context, n int) bool {
+	ctx.Lock()
+	defer ctx.Unlock()
+	open, _ := ctx.Value(channelCountKey{}).(int)
+	if open+n > maxChannels {
+		return false
+	}
+	ctx.SetValue(channelCountKey{}, open+n)
+	return true
 }
 
 type shellSession struct {
@@ -25,7 +42,13 @@ func (s shellSession) Pty() (ssh.Pty, <-chan ssh.Window, bool) {
 }
 
 func shellOnly(srv *ssh.Server, conn *gossh.ServerConn, ch gossh.NewChannel, ctx ssh.Context) {
-	channel := shellChannel{ch, make(chan ssh.Window, 1)}
+	if !addChannels(ctx, 1) {
+		_ = ch.Reject(gossh.ResourceShortage, "too many sessions on this connection")
+		return
+	}
+	defer addChannels(ctx, -1)
+	channel := shellChannel{ch, make(chan ssh.Window, 1), make(chan struct{})}
+	defer close(channel.done)
 	sessionServer := &ssh.Server{
 		PtyHandler:  srv.PtyHandler,
 		PtyCallback: srv.PtyCallback,
@@ -48,7 +71,13 @@ func (c shellChannel) Accept() (gossh.Channel, <-chan *gossh.Request, error) {
 		for req := range requests {
 			switch {
 			case req.Type == "pty-req", req.Type == "shell" && len(req.Payload) == 0:
-				allowed <- req
+				select {
+				case allowed <- req:
+				case <-c.done:
+					// The handler has gone, for example after a panic. Keep
+					// draining, as unread requests stall the whole connection.
+					_ = req.Reply(false, nil)
+				}
 			case req.Type == "window-change":
 				var w struct{ Cols, Rows, X, Y uint32 }
 				if gossh.Unmarshal(req.Payload, &w) != nil {

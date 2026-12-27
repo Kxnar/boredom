@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild app.js style.css --bundle --loader:.woff2=file --footer:css=\"/* $(cat node_modules/@fontsource/*/LICENSE) */\" --format=esm --minify --target=es2020 --outdir=dist && gzip -knf dist/app.js dist/style.css"
+    "build": "esbuild app.js style.css --bundle --loader:.woff2=file --footer:css=\"/* $(cat node_modules/@fontsource/*/LICENSE) */\" --format=esm --minify --target=es2020 --outdir=dist && gzip -knf dist/app.js dist/style.css",
+    "test": "node --test *.test.js"
   },
   "dependencies": {
     "@discord/embedded-app-sdk": "2.5.0",

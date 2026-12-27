@@ -1,23 +1,22 @@
 # boredom
 
-Seven puzzles for your terminal.
+Seven daily puzzles for your terminal. Play solo, share a seed with a friend, or race for a spot on the SSH leaderboard.
 
-<img src="previews/crowns.png" alt="Crowns" width="32%"> <img src="previews/circuit.png" alt="Circuit" width="32%"> <img src="previews/sudoku.png" alt="Mini Sudoku" width="32%">
+![A terminal session playing Binairo+, Crowns and Five](previews/demo.gif)
 
-## Install and play
+## Play
+
+On Linux with Python 3.11 or newer, run the following commands. The installer downloads the word lists on the first run.
 
 ```sh
 git clone https://github.com/Kxnar/boredom.git
 cd boredom
 ./install.sh
-~/.local/bin/boredom
+~/.local/bin/boredom --daily
 ```
 
-## Play over SSH
+Pick a game with the arrow keys and Enter. Press `?` for the rules or Esc to go back.
 
-To try the [daily leaderboard](deploy/README.md) locally, run `npm ci --prefix worker`
-and `./deploy/local.sh`. In another terminal, run `ssh -p 2222 localhost`.
+To play the same board as a friend, both run `~/.local/bin/boredom crowns --seed river-17`.
 
-You'll need an SSH key. If you don't have one, run `ssh-keygen -t ed25519` first.
-
-In [Discord](deploy/README.md#discord), use `/boredom` for the menu or `/tango` to jump into Binairo+.
+[Host a local SSH arcade](deploy/README.md#local) · [Set up Discord](deploy/README.md#discord) · [Puzzle checks](docs/PUZZLE_VERIFICATION.md) · [Benchmarks](docs/BENCHMARKS.md) · [Security](docs/SECURITY.md) · [Word lists](NOTICE.md)

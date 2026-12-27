@@ -236,6 +236,13 @@ and `worker/.wrangler/production/secrets.json`. Back these up privately.
 The script applies pending migrations and deploys the leaderboard and API.
 Local scores and the Discord Activity stay separate.
 
+When updating an existing D1 database (including the local Wrangler database
+used by the Windows watcher, which copies `worker/src` and `wrangler.jsonc`
+without running migrations automatically), apply pending migrations explicitly
+from the `worker` directory with `npx wrangler d1 migrations apply boredom --local` (or `--remote` for a
+deployed D1 instance). Migration `0005_query_indexes.sql` is additive and
+creates covering indexes for daily rankings, recap streaks and comparisons. The Worker also supports databases with migrations 0001–0004 alone.
+
 To play through the deployed API after building the arcade, run
 `BOREDOM_API_URL=https://your-worker.workers.dev ./deploy/cloud-ssh.sh`
 with the URL Wrangler printed. This starts SSH locally and keeps production
@@ -299,6 +306,21 @@ sudo ssh-keygen -lf /var/lib/boredom/host_ed25519
 Share the fingerprint and `ssh -p 2222 YOUR_VM`. Test from outside the VM,
 complete a game and check the Worker URL. Its public page caches for up to
 one minute. Keep the previous archive and binary for rollback.
+
+Schedule restarts after ranked games finish. Active games live in memory.
+A restart can leave an unfinished attempt spent for the day. Back up the
+score and archive databases before switching versions and retain the previous
+Worker source as well as the bot release for rollback. Verify saved scores
+and streaks after switching. A page load alone cannot confirm score writes.
+
+At startup `boredom-ssh` compiles `boredom.pyz` once into a sealed in-memory
+file, so replacing `boredom.pyz` on disk does not affect running sessions and
+requires draining/restarting `boredom.service` to take effect. By default the
+listener caps connections at `-max-conns 64` and `-max-conns-per-ip 8` per IPv4
+address or IPv6 `/64` (so nine concurrent clients behind a single NAT/router
+reach the per-address cap before seeing the arcade-full message). If the SSH
+port sits behind a TCP tunnel, NAT or proxy that hides client addresses, enforce
+per-address limits at the proxy and pass `-max-conns-per-ip 0` to `boredom-ssh`.
 
 ### Always-on Discord bot
 

@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Fetch word lists
+        run: python3 fetch_words.py
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s . -p 'test_*.py' -v
+      - name: Verify Binairo+ uniqueness
+        run: python3 verify_binary.py
+      - name: Install archive and run smoke test
+        run: |
+          ./install.sh
+          PATH="$HOME/.local/bin:$PATH" python3 smoke.py
+
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: Test with race detector
+        run: go test -race -v ./...
+
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck and test
+        run: npm test
+
+  activity:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: activity
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: activity/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Build bundle
+        run: npm run build
+      - name: Run unit tests
+        run: npm test
+
+  discord-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: activity/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: discord_bot/requirements.txt
+      - name: Build Discord activity assets
+        run: npm ci --prefix activity && npm run build --prefix activity
+      - name: Install bot dependencies
+        run: pip install -r discord_bot/requirements.txt
+      - name: Fetch word lists
+        run: python3 fetch_words.py
+      - name: Run Discord bot tests
+        run: python3 -m unittest discord_bot.check -v

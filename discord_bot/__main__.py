@@ -6,12 +6,13 @@ import logging
 import os
 import re
 from datetime import date
+from importlib.resources import files
 
 import aiohttp
 import discord
 from discord import app_commands as commands
 
-from boredom import archive, wordle
+from boredom import archive, wordle, word_pins
 from boredom.games import ALIASES
 from boredom.remix import WORDS
 
@@ -25,6 +26,10 @@ from .arcade import (
 )
 from .boards import DAILY, DISPLAY, TITLES, yesterday
 from .recap import Recaps
+
+# The release builder imports this entry point from the staged directory
+# before activation. Validate the actual copies that the bot will use.
+word_pins.verify(files("boredom").joinpath("data"))
 
 log = logging.getLogger("discord.boredom")
 

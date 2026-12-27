@@ -25,6 +25,7 @@ import (
 // deterministic output and no dependency on a packaged zipapp.
 const probe = `
 import json, os, signal, sys, time, tty
+assert sys.flags.isolated and sys.flags.no_user_site and sys.flags.ignore_environment
 assert os.isatty(0) and os.isatty(1) and os.isatty(2)
 assert os.environ['TERM'] == 'xterm-256color' and os.environ['SSH_CONNECTION']
 assert os.getcwd() == os.environ['HOME'] == os.environ['XDG_CONFIG_HOME']
@@ -58,18 +59,30 @@ while True:
 `
 
 type arcadeTest struct {
-	game *gameServer
-	addr string
-	cfg  gossh.ClientConfig
-	key  gossh.PublicKey
+	game     *gameServer
+	listener *limitedListener
+	addr     string
+	cfg      gossh.ClientConfig
+	key      gossh.PublicKey
 }
 
 func startArcade(t *testing.T, rank *ranking, idle time.Duration) *arcadeTest {
+	t.Helper()
+	return startArcadeWithLimits(t, rank, idle, defaultLimits.conns, defaultLimits.connsPerIP)
+}
+
+func startArcadeWithLimits(t *testing.T, rank *ranking, idle time.Duration, conns, perIP int) *arcadeTest {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("BOREDOM_HISTORY", filepath.Join(dir, "history.db"))
 	path := filepath.Join(dir, "probe.py")
 	mustSSH(t, os.WriteFile(path, []byte(probe), 0600))
+	return startArchive(t, rank, idle, conns, perIP, path)
+}
+
+func startArchive(t *testing.T, rank *ranking, idle time.Duration, conns, perIP int, path string) *arcadeTest {
+	t.Helper()
+	dir := t.TempDir()
 	g, err := newGame("python3", path, rank)
 	mustSSH(t, err)
 	if cap(g.slots) != 12 || g.inputTimeout != 15*time.Minute {
@@ -92,8 +105,9 @@ func startArcade(t *testing.T, rank *ranking, idle time.Duration) *arcadeTest {
 	if info.Mode().Perm() != 0600 || !ssh.KeysEqual(hostKey, second.HostSigners[0].PublicKey()) {
 		t.Fatal("host key must be private and persistent")
 	}
-	listener, err := net.Listen("tcp", srv.Addr)
+	tcp, err := net.Listen("tcp", srv.Addr)
 	mustSSH(t, err)
+	listener := limitListener(tcp, limits{conns: conns, connsPerIP: perIP})
 	ended := make(chan error, 1)
 	go func() { ended <- srv.Serve(listener) }()
 	t.Cleanup(func() {
@@ -108,7 +122,7 @@ func startArcade(t *testing.T, rank *ranking, idle time.Duration) *arcadeTest {
 	mustSSH(t, err)
 	key, err := gossh.NewSignerFromKey(private)
 	mustSSH(t, err)
-	return &arcadeTest{g, listener.Addr().String(), gossh.ClientConfig{
+	return &arcadeTest{g, listener, listener.Addr().String(), gossh.ClientConfig{
 		User: "player", HostKeyCallback: gossh.FixedHostKey(hostKey),
 		Auth: []gossh.AuthMethod{gossh.PublicKeys(key)},
 	}, key.PublicKey()}
@@ -322,4 +336,65 @@ func TestSSHInputOnlyTimeout(t *testing.T) {
 		t.Fatalf("input-only timer elapsed %v after last input", elapsed)
 	}
 	p.cleaned(t)
+}
+
+func TestSSHSlotDuringScoreCleanup(t *testing.T) {
+	saving := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	rank := fakeRanking(t, func(w http.ResponseWriter, path string, req finishRequest) {
+		switch path {
+		case "/v1/attempts/start":
+			fmt.Fprintf(w, `{"attempt_id":%q}`, req.AttemptID)
+			return
+		case "/v1/attempts/finish":
+			saving <- struct{}{}
+			<-unblock
+		}
+		writeSnapshot(w, req.Day)
+	})
+	a := startArcade(t, rank, 0)
+	defer close(unblock)
+	rankedProbe := strings.Replace(probe, "msg['snapshot'] is None", "msg['snapshot']", 1)
+	rankedProbe = strings.Replace(rankedProbe, "== 'practice'", "== 'ranked'", 1)
+	mustSSH(t, os.WriteFile(a.game.archive, []byte(rankedProbe), 0600))
+	c := a.connect(t)
+	p := openProbe(t, c)
+	p.ready(t)
+	mustSSH(t, c.Close())
+	select {
+	case <-saving:
+	case <-time.After(3 * time.Second):
+		t.Fatal("attempt was not closed")
+	}
+	for end := time.Now().Add(time.Second); len(a.game.slots) > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("exited game still holds a slot during HTTP cleanup")
+		}
+	}
+	id := rank.playerID(a.key.Marshal())
+	if reason := a.game.acquire(id); !strings.Contains(reason, "already") {
+		if reason == "" {
+			a.game.release(id)
+		}
+		t.Fatalf("ranked key was not reserved during cleanup: %q", reason)
+	}
+}
+
+func TestBoundedScoreCleanup(t *testing.T) {
+	g := &gameServer{slots: make(chan struct{}, 1), players: make(map[string]bool)}
+	for _, id := range []string{"first", "second"} {
+		if reason := g.acquire(id); reason != "" {
+			t.Fatal(reason)
+		}
+		g.gameExited(id)
+	}
+	if g.draining != 1 || g.acquire("third") == "" {
+		t.Fatal("unbounded cleanup")
+	}
+	g.release("second")
+	g.release("first")
+	if len(g.slots) != 0 || g.draining != 0 || len(g.players) != 0 {
+		t.Fatal("cleanup left a reservation")
+	}
+	g.shutdown()
 }

@@ -26,6 +26,22 @@ from .five import FiveArchive
 
 ROOT = Path(__file__).resolve().parent.parent / "activity"
 DISCORD = "https://discord.com/api/v10"
+# Entries expire by themselves. The caps stop a flood of logins, launches or
+# invites from growing the bot's memory before they do.
+LIMITS = {"sessions": 1000, "pending": 1000, "invites": 1000}
+# Discord's own proxy frames this page, so leave frame-ancestors to Discord.
+# Scripts, styles and fonts are local files, and portraits are data URLs.
+# Sent as Report-Only until desktop and mobile launches are verified inside
+# Discord's iframe (check fonts, board input, invites and console reports
+# before switching to Content-Security-Policy).
+SECURITY = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy-Report-Only": (
+        "default-src 'self'; img-src 'self' data:; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'"
+    ),
+}
 _REAL_CALENDAR_DAYS = archive.calendar_days
 _REAL_WORDLE_DATES = wordle.dates
 
@@ -132,6 +148,10 @@ def json(data, status=200, *, accept_gzip=False):
     )
 
 
+async def secure(request, response):
+    response.headers.update(SECURITY)
+
+
 class Activity:
     def __init__(self, arcade, app_id, guild, secret, token, recaps=None):
         self.recaps = recaps
@@ -145,6 +165,7 @@ class Activity:
         self.sessions = {}
         self._calendar_cache = None
         self.invites = {}
+        self._next_login = 0.0
 
     @cached_property
     def five(self):
@@ -276,6 +297,7 @@ class Activity:
         # LAUNCH_ACTIVITY has no custom payload. The callback identifies the
         # instance, and each participant may have requested a different game.
         self.expire()
+        self.make_room("pending", uid)
         self.pending[uid] = (time.monotonic() + 120, instance, str(channel), kind, ranked)
 
     def expire(self):
@@ -283,6 +305,39 @@ class Activity:
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
         self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
         self.invites = {k: v for k, v in self.invites.items() if v[0] > now}
+
+    def make_room(self, name, key, *, allow_confirmed=True):
+        """Evict the entries closest to expiry before adding one more.
+
+        Returns False if no eligible entry can be evicted (for example, an
+        unconfirmed login arriving when every session slot holds a confirmed
+        player).
+        """
+        entries = getattr(self, name)
+        excess = len(entries) - (key in entries) - LIMITS[name] + 1
+        if excess <= 0:
+            return True
+
+        def age(k):
+            v = entries[k]
+            # Logins that never proved they belong to this server go first.
+            return (v.confirmed, v.expires) if isinstance(v, Session) else v[0]
+
+        eligible = [
+            k
+            for k in entries
+            if k != key
+            and (
+                allow_confirmed
+                or not isinstance(entries[k], Session)
+                or not entries[k].confirmed
+            )
+        ]
+        if len(eligible) < excess:
+            return False
+        for k in sorted(eligible, key=age)[:excess]:
+            del entries[k]
+        return True
 
     async def discord(self, path, auth=None, form=None):
         async with self.arcade.worker.http.request(
@@ -306,6 +361,12 @@ class Activity:
             or not re.fullmatch(r"[\w-]{1,200}", instance)
         ):
             raise web.HTTPBadRequest()
+        # Charge before the first await, including failed sign-ins. The origin
+        # is behind a proxy, so use one budget without trusting IP headers.
+        now = time.monotonic()
+        if self._next_login + 0.5 > now + 15:
+            raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
+        self._next_login = max(now, self._next_login) + 0.5
         grant = await self.discord(
             "/oauth2/token",
             form={
@@ -320,6 +381,10 @@ class Activity:
         self.expire()
         ticket = secrets.token_urlsafe(32)
         uid = int(me["id"])
+        pending = self.pending.get(uid)
+        matched = bool(pending and pending[1] == instance)
+        if not self.make_room("sessions", ticket, allow_confirmed=matched):
+            raise web.HTTPServiceUnavailable()
         session = self.sessions[ticket] = Session(
             uid,
             instance,
@@ -329,14 +394,11 @@ class Activity:
         )
         # Avoid an extra network round trip for a launch from a slash command.
         response = {"access_token": access, "ticket": ticket}
-        pending = self.pending.get(uid)
-        if pending and pending[1] == instance:
+        if matched:
             self.confirm(session, pending[2])
             kind, ranked = self.pending.pop(uid)[3:]
             response["game"], response["ranked"] = kind, ranked
             await self._attach_launch_data(response, session, kind, ranked, data)
-        else:
-            self.prewarm(uid, session.username)
         return json(response, accept_gzip=accept_gzip)
 
     def confirm(self, session, channel):
@@ -349,6 +411,9 @@ class Activity:
         ready = self.launches.get(session.uid)
         if ready:
             await ready.wait()
+        self.expire()
+        if session.expires <= time.monotonic():
+            raise web.HTTPUnauthorized()
         pending = self.pending.get(session.uid)
         if pending and (pending[1] == session.instance or (
             not pending[1] and session.confirmed and session.channel is not None
@@ -369,7 +434,11 @@ class Activity:
                 or info.get("instance_id") != session.instance
             ):
                 raise web.HTTPForbidden()
+            self.expire()
+            if session.expires <= time.monotonic():
+                raise web.HTTPUnauthorized()
             self.confirm(session, location.get("channel_id"))
+            self.prewarm(session.uid, session.username)
             if pending and (pending[1] or pending[2] != location.get("channel_id")):
                 pending = None
         else:
@@ -440,7 +509,7 @@ class Activity:
             return json({"error": str(exc)}, 409)
         except (aiohttp.ClientError, TimeoutError):
             raise web.HTTPServiceUnavailable() from None
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, RecursionError, LookupError):
             raise web.HTTPBadRequest() from None
 
     async def play(
@@ -522,6 +591,8 @@ class Activity:
         if action == "invite":
             if kind != "five" or not instance or not channel:
                 raise web.HTTPBadRequest()
+            self.expire()
+            self.make_room("invites", (channel, instance))
             self.invites[channel, instance] = (time.monotonic() + 1800, active.request["day"])
             return json({})
         if action == "hint":
@@ -700,6 +771,7 @@ class Activity:
             return web.Response(body=raw, headers=headers, content_type=ctype.split(";")[0], charset="utf-8")
 
         app = web.Application(client_max_size=8192)
+        app.on_response_prepare.append(secure)
         app.router.add_get("/", index)
         app.router.add_get("/{name}", asset)
         app.router.add_post("/api/{action}", self.api)

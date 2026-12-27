@@ -2,13 +2,11 @@
 
 import time
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
 
 from . import settings as prefs
 from .app import KINDS, fresh
 from .games import GAMES, Game
 from .history_ui import ArchiveApp
-from .remix import Remix
 from .screen import LOGO
 
 CATEGORIES = ("overall", *KINDS)
@@ -98,6 +96,8 @@ class HostedApp(ArchiveApp):
     def receive(self, msg):
         event = msg["type"]
         if event == "init" and self.modal == "connecting":
+            from datetime import date
+
             self.day = date.fromisoformat(msg["day"]).isoformat()
             self.snapshot = msg.get("snapshot")
             if not prefs.BASE.fullmatch(msg["seed"]):
@@ -195,7 +195,7 @@ class HostedApp(ArchiveApp):
             self.running = False
         elif self.locked or k in ("#", "copy"):
             return
-        elif self.modal == "archive" or isinstance(self.game, Remix):
+        elif self.modal == "archive" or getattr(self.game, "is_remix", False):
             super().key(k)
         elif self.modal == "failed":
             if k in ("enter", "r"):
@@ -361,6 +361,8 @@ class HostedApp(ArchiveApp):
                     self.stats_panel(s, y)
                 else:
                     self.ranks_panel(s, y)
+                from datetime import UTC, datetime
+
                 stamp = datetime.fromtimestamp(self.snapshot["as_of_ms"] / 1000, UTC)
                 s.center(y + 18, f"Updated {stamp:%Y-%m-%d %H:%M:%S} UTC", "m")
             else:
