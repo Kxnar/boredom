@@ -233,14 +233,21 @@ def run(app, control=None):
                 before = int(g.elapsed)
                 g.elapsed += monotonic() - t
                 redraw |= g.options["timer"] and before != int(g.elapsed)
+            hidden = w < 52 or h < 22
             if fd in ready:
+                # The terminal can shrink while select waits for this input.
+                cols, rows, _ = terminal_size(fd)
+                hidden |= cols < 52 or rows < 22
                 data = os.read(fd, 4096)
                 if not data:
                     break
                 buf.extend(data)
             for ev in decode(buf, not ready):
-                if control and (w < 52 or h < 22):
-                    # Never reserve a game while only the resize prompt is visible.
+                if hidden:
+                    # Discard play behind the resize prompt, including held input.
+                    app.drag = None
+                    if app.game:
+                        app.game.stroke = None
                     if ev == "quit" or isinstance(ev, KeyEvent) and ev.key == "quit":
                         app.running = False
                     continue
