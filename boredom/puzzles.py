@@ -1,11 +1,55 @@
 """Seeded puzzle factories. All choices are made from ordered collections."""
 
+import errno
+import os
 from collections import Counter
 from functools import lru_cache
 from hashlib import sha256
 from itertools import pairwise, product
 from math import isqrt
 from random import Random
+
+REQUIRED_DATA = (
+    "answers.txt",
+    "extra_answers.txt",
+    "wordle-4-guess.txt",
+    "wordle-4-mystery.txt",
+    "wordle-5-guess.txt",
+    "wordle-5-mystery.txt",
+    "wordle-6-guess.txt",
+    "wordle-6-mystery.txt",
+)
+
+
+def _verify_data_files():
+    """Fail fast at import time if any required word list is missing, without reading contents."""
+    data_dir = os.path.join(os.path.dirname(__file__), "data")
+    if os.path.isdir(data_dir):
+        for name in REQUIRED_DATA:
+            path = os.path.join(data_dir, name)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return
+    loader = globals().get("__loader__")
+    zip_files = getattr(loader, "_files", None)
+    if zip_files is None:
+        get_files = getattr(loader, "_get_files", None)
+        if callable(get_files):
+            zip_files = get_files()
+    if isinstance(zip_files, dict):
+        prefix = os.path.join("boredom", "data", "")
+        for name in REQUIRED_DATA:
+            if (prefix + name) not in zip_files and f"boredom/data/{name}" not in zip_files:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), f"boredom/data/{name}"
+                )
+        return
+    root = _data()
+    for name in REQUIRED_DATA:
+        if not root.joinpath(name).is_file():
+            raise FileNotFoundError(
+                errno.ENOENT, os.strerror(errno.ENOENT), f"boredom/data/{name}"
+            )
 
 
 @lru_cache
@@ -15,20 +59,20 @@ def _data():
     return files("boredom").joinpath("data")
 
 
+_verify_data_files()
+
+
 @lru_cache
 def _bit_len():
     return tuple(i.bit_length() for i in range(512))
 
 
 @lru_cache
-def _popcnt9():
-    return tuple(i.bit_count() for i in range(512))
-
-
-@lru_cache
-def _binary_tables():
-    bits_of = tuple(tuple(j for j in range(10) if m & (1 << j)) for m in range(1024))
-    lsb_idx = tuple((m & -m).bit_length() - 1 if m else -1 for m in range(1024))
+def _binary_tables(n=10):
+    width = max(10, n)
+    limit = 1 << width
+    bits_of = tuple(tuple(j for j in range(width) if m & (1 << j)) for m in range(limit))
+    lsb_idx = tuple((m & -m).bit_length() - 1 if m else -1 for m in range(limit))
     return bits_of, lsb_idx
 
 
@@ -358,204 +402,129 @@ def sudokus(board, rng=None):
     yield from search(empties)
 
 
-def _sudoku_has_other_solution(board, n, skip_pos, skip_val, rows, cols, boxes, empties):
-    """Return True iff board has any solution with board[skip_pos] != skip_val."""
-    row_of, col_of, box_of, full, _, _ = _sudoku_meta(n)
-    popcnt = _popcnt9()
-    sr = row_of[skip_pos]
-    sc = col_of[skip_pos]
-    sb = box_of[skip_pos]
-    other_bits = (full ^ (rows[sr] | cols[sc] | boxes[sb])) & ~(1 << (skip_val - 1))
-    if not other_bits:
-        return False
+@lru_cache
+def _sudoku_cover(n):
+    """Pack exact-cover columns into an integer, n candidate bits + a guard bit each.
 
-    r_arr = rows[:]
-    c_arr = cols[:]
-    b_arr = boxes[:]
-    emp = empties[:]
-    n_emp = len(emp)
-    trail = []
-    t_append = trail.append
+    A placement covers four columns: cell, row-digit, column-digit and
+    box-digit. Represent it by one bit in each. Each column indexes the
+    complete four-bit masks of its possible placements, so eliminating a
+    conflict removes all four copies together.
+    """
+    row, col, box, _, _, _ = _sudoku_meta(n)
+    nn = n * n
+    columns = [0] * (4 * nn)
+    assignments = []
+    options = [-1] * (4 * nn * (n + 1))
+    positions = [0] * len(columns)
+    bits = []
+    for i in range(nn):
+        for d in range(n):
+            keys = (
+                i, nn + n * row[i] + d,
+                2 * nn + n * col[i] + d, 3 * nn + n * box[i] + d,
+            )
+            bit = 0
+            for key in keys:
+                pos = key * (n + 1) + positions[key]
+                positions[key] += 1
+                options[pos] = len(assignments)
+                bit |= 1 << pos
+            for key in keys:
+                columns[key] |= bit
+            assignments.append(keys)
+            bits.append(bit)
+    masks = [sum(1 << (k * (n + 1) + n) for k in keys) for keys in assignments]
+    keep = [
+        ~(columns[a] | columns[b] | columns[c] | columns[d])
+        for a, b, c, d in assignments
+    ]
+    low = sum(1 << (k * (n + 1)) for k in range(len(columns)))
+    high = low << n
+    return columns, assignments, masks, keep, low, high, options, bits
 
-    def undo(mark):
-        for k in range(mark, len(trail)):
-            tr, tc, tb, tbit = trail[k]
-            r_arr[tr] ^= tbit
-            c_arr[tc] ^= tbit
-            b_arr[tb] ^= tbit
-        del trail[mark:]
 
-    def search(limit):
-        mark = len(trail)
-        cur_limit = limit
-        # Propagate naked singles and bit-parallel hidden singles in-place on emp[:cur_limit].
-        while True:
-            progressed = False
-            best_idx = -1
-            best_avail = 0
-            best_cnt = n + 1
-            r1 = [0] * n
-            r2 = [0] * n
-            c1 = [0] * n
-            c2 = [0] * n
-            b1 = [0] * n
-            b2 = [0] * n
-            idx = 0
-            while idx < cur_limit:
-                i = emp[idx]
-                r = row_of[i]
-                c = col_of[i]
-                bx = box_of[i]
-                avail = full ^ (r_arr[r] | c_arr[c] | b_arr[bx])
-                if not avail:
-                    undo(mark)
-                    return False
-                if not (avail & (avail - 1)):
-                    r_arr[r] |= avail
-                    c_arr[c] |= avail
-                    b_arr[bx] |= avail
-                    t_append((r, c, bx, avail))
-                    cur_limit -= 1
-                    emp[idx], emp[cur_limit] = emp[cur_limit], emp[idx]
-                    progressed = True
-                else:
-                    if not progressed:
-                        r2[r] |= r1[r] & avail
-                        r1[r] |= avail
-                        c2[c] |= c1[c] & avail
-                        c1[c] |= avail
-                        b2[bx] |= b1[bx] & avail
-                        b1[bx] |= avail
-                        cnt = popcnt[avail]
-                        if cnt < best_cnt:
-                            best_cnt = cnt
-                            best_idx = idx
-                            best_avail = avail
-                    idx += 1
-            if cur_limit == 0:
-                return True
-            if progressed:
-                continue
-            hs_r = [0] * n
-            hs_c = [0] * n
-            hs_b = [0] * n
-            any_hs = False
-            for u in range(n):
-                if (
-                    (r1[u] | r_arr[u]) != full
-                    or (c1[u] | c_arr[u]) != full
-                    or (b1[u] | b_arr[u]) != full
-                ):
-                    undo(mark)
-                    return False
-                hr = r1[u] & ~r2[u]
-                hc = c1[u] & ~c2[u]
-                hb = b1[u] & ~b2[u]
-                if hr or hc or hb:
-                    hs_r[u] = hr
-                    hs_c[u] = hc
-                    hs_b[u] = hb
-                    any_hs = True
-            if any_hs:
-                idx = 0
-                while idx < cur_limit:
-                    i = emp[idx]
-                    r = row_of[i]
-                    c = col_of[i]
-                    bx = box_of[i]
-                    av = full ^ (r_arr[r] | c_arr[c] | b_arr[bx])
-                    if not av:
-                        undo(mark)
+def _sudoku_clues(solution, order, n, target):
+    """A new completion must differ at the clue being removed.
+
+    Test exact cover with that one placement forbidden. The previously
+    accepted deletions are still guaranteed to have a unique completion.
+    """
+    columns, assignments, masks, keep, low, high, options, bits = _sudoku_cover(n)
+    originals = [i * n + value - 1 for i, value in enumerate(solution)]
+    full = (1 << n) - 1
+
+    def alternative(available, needed):
+        while needed:
+            # Subtract one per column. A guard bit clears iff that column was
+            # empty. Clear one candidate per column and repeat for singles.
+            reduced = (available | high) - low
+            if reduced & needed != needed:
+                return False
+            fewer = available & reduced
+            reduced = (fewer | high) - low
+            forced = needed & ~reduced
+            if forced:
+                while forced:
+                    start = forced.bit_length() - 1 - n
+                    choices = (available >> start) & full
+                    if not choices:
                         return False
-                    forced = av & (hs_r[r] | hs_c[c] | hs_b[bx])
-                    if forced:
-                        if forced & (forced - 1):
-                            undo(mark)
-                            return False
-                        r_arr[r] |= forced
-                        c_arr[c] |= forced
-                        b_arr[bx] |= forced
-                        t_append((r, c, bx, forced))
-                        cur_limit -= 1
-                        emp[idx], emp[cur_limit] = emp[cur_limit], emp[idx]
-                        progressed = True
-                    else:
-                        idx += 1
-                if cur_limit == 0:
+                    move = options[start + choices.bit_length() - 1]
+                    available &= keep[move]
+                    needed ^= masks[move]
+                    forced &= needed
+                continue
+            # Branch on a pair if possible.
+            fewer &= reduced
+            branch = (needed & ~((fewer | high) - low)) or needed
+            start = branch.bit_length() - 1 - n
+            choices = (available >> start) & full
+            while choices:
+                idx = choices.bit_length() - 1
+                choices ^= 1 << idx
+                move = options[start + idx]
+                remaining = needed ^ masks[move]
+                allowed = available & keep[move]
+                if not choices:
+                    available, needed = allowed, remaining
+                    break
+                if alternative(allowed, remaining):
                     return True
-                if progressed:
-                    continue
+        return True
+
+    board = list(solution)
+    cells = rows = cols = boxes = released = 0
+    blanks = 0
+    for i in order:
+        original = originals[i]
+        a, b, c, d = assignments[original]
+        # Intersect the four sets of released constraints. A placement
+        # survives only if it conflicts with no remaining given.
+        new_cells = cells | (columns[a] ^ bits[original])
+        new_rows = rows | columns[b]
+        new_cols = cols | columns[c]
+        new_boxes = boxes | columns[d]
+        available = new_cells & new_rows & new_cols & new_boxes
+        if (
+            available & columns[a] and available & columns[b]
+            and available & columns[c] and available & columns[d]
+            and alternative(available, released | masks[original])
+        ):
+            continue
+        released |= masks[original]
+        cells, rows, cols, boxes = new_cells | bits[original], new_rows, new_cols, new_boxes
+        board[i] = 0
+        blanks += 1
+        if blanks == target:
             break
-
-        pos = emp[best_idx]
-        next_limit = cur_limit - 1
-        emp[best_idx], emp[next_limit] = emp[next_limit], emp[best_idx]
-        r = row_of[pos]
-        c = col_of[pos]
-        bx = box_of[pos]
-        m = best_avail
-        while m:
-            lb = m & -m
-            m ^= lb
-            r_arr[r] |= lb
-            c_arr[c] |= lb
-            b_arr[bx] |= lb
-            if search(next_limit):
-                return True
-            r_arr[r] ^= lb
-            c_arr[c] ^= lb
-            b_arr[bx] ^= lb
-        emp[best_idx], emp[next_limit] = emp[next_limit], emp[best_idx]
-        undo(mark)
-        return False
-
-    m = other_bits
-    while m:
-        lb = m & -m
-        m ^= lb
-        r_arr[sr] |= lb
-        c_arr[sc] |= lb
-        b_arr[sb] |= lb
-        if search(n_emp):
-            return True
-        r_arr[sr] ^= lb
-        c_arr[sc] ^= lb
-        b_arr[sb] ^= lb
-    return False
+    return board
 
 
 def fill_grid(rng, binary, n=6, hard=False):
     if binary:
         return binary_grid(rng, n, hard)
-    if hard or n != 6:
-        return rated_sudoku(rng, n, hard)
-    solution = next(sudokus([0] * 36, rng))
-    row_of, col_of, box_of, full, _, _ = _sudoku_meta(6)
-    rows = [full] * 6
-    cols = [full] * 6
-    boxes = [full] * 6
-    board = list(solution)
-    empties = []
-    for i in rng.sample(range(36), 36):
-        val = solution[i]
-        bit = 1 << (val - 1)
-        r = row_of[i]
-        c = col_of[i]
-        bx = box_of[i]
-        rows[r] ^= bit
-        cols[c] ^= bit
-        boxes[bx] ^= bit
-        board[i] = 0
-        if _sudoku_has_other_solution(board, 6, i, val, rows, cols, boxes, empties):
-            board[i] = val
-            rows[r] |= bit
-            cols[c] |= bit
-            boxes[bx] |= bit
-        else:
-            empties.append(i)
-            if len(empties) >= 24:
-                break
-    return board, solution, {}
+    return rated_sudoku(rng, n, hard)
 
 
 def binary_deductions(board, links):
@@ -638,141 +607,59 @@ def square(i, n):
     return f"{chr(65 + i % n)}{i // n + 1}"
 
 
-def _deduction_solvable(n, init_possible, init_empty, left):
-    """Return True iff single-line deductions solve all `left` empty cells.
+def _binary_recover(n, blanks, forced, target, required):
+    """Can deductions recover the removed clue or both ends of a removed link?
 
-    Because single-line deductions are monotone, immediate propagation reaches
-    the exact same fixed point as wave-by-wave propagation without wave tracking.
+    The previous puzzle was deduction-solvable. Once the missing information
+    is forced, monotonicity guarantees the rest of that proof still works.
+    Values always agree with the known solution, so only track blank positions.
     """
-    _, masks, not_masks, _, _, row_bits, cache = _binary_meta(n)
-    bits_of, lsb_idx = _binary_tables()
-    cache_get = cache.get
-    possible = init_possible[:]
-    empty_mask = init_empty[:]
-    pend_r = 0
-    pend_c = 0
-    for r in range(n):
-        if empty_mask[r]:
-            pend_r |= 1 << r
-        if empty_mask[n + r]:
-            pend_c |= 1 << r
-    while (pend_r or pend_c) and left:
-        while pend_r:
-            r = lsb_idx[pend_r]
-            pend_r &= pend_r - 1
-            em = empty_mask[r]
+    bits_of, _ = _binary_tables(n)
+    empty = blanks[:]
+    pending = (1 << n) - 1
+    other = pending
+    base = 0
+    while pending:
+        for k in bits_of[pending]:
+            line = base + k
+            em = empty[line]
             if not em:
                 continue
-            choices = possible[r]
-            if not choices:
-                return False
-            if not (choices & (choices - 1)):
-                rb = row_bits[choices.bit_length() - 1]
-                f1 = rb & em
-                f2 = em ^ f1
-            else:
-                res = cache_get(choices)
-                if res is None:
-                    a1 = 0
-                    a2 = 0
-                    for j in range(n):
-                        if not (choices & masks[j]):
-                            a2 |= 1 << j
-                        elif not (choices & not_masks[j]):
-                            a1 |= 1 << j
-                    res = (a1, a2)
-                    if len(cache) < 16384:
-                        cache[choices] = res
-                f1 = res[0] & em
-                f2 = res[1] & em
-            if not (f1 | f2):
-                continue
-            empty_mask[r] = em ^ (f1 | f2)
-            rbit = 1 << r
-            if f1:
-                m1 = masks[r]
-                for c in bits_of[f1]:
-                    left -= 1
-                    nc = n + c
-                    empty_mask[nc] ^= rbit
-                    npc = possible[nc] & m1
-                    if not npc:
-                        return False
-                    if npc != possible[nc]:
-                        possible[nc] = npc
-                        if empty_mask[nc]:
-                            pend_c |= 1 << c
-            if f2:
-                m2 = not_masks[r]
-                for c in bits_of[f2]:
-                    left -= 1
-                    nc = n + c
-                    empty_mask[nc] ^= rbit
-                    npc = possible[nc] & m2
-                    if not npc:
-                        return False
-                    if npc != possible[nc]:
-                        possible[nc] = npc
-                        if empty_mask[nc]:
-                            pend_c |= 1 << c
-        while pend_c:
-            c = lsb_idx[pend_c]
-            pend_c &= pend_c - 1
-            nc = n + c
-            em = empty_mask[nc]
-            if not em:
-                continue
-            choices = possible[nc]
-            if not choices:
-                return False
-            if not (choices & (choices - 1)):
-                rb = row_bits[choices.bit_length() - 1]
-                f1 = rb & em
-                f2 = em ^ f1
-            else:
-                res = cache_get(choices)
-                if res is None:
-                    a1 = 0
-                    a2 = 0
-                    for j in range(n):
-                        if not (choices & masks[j]):
-                            a2 |= 1 << j
-                        elif not (choices & not_masks[j]):
-                            a1 |= 1 << j
-                    res = (a1, a2)
-                    if len(cache) < 16384:
-                        cache[choices] = res
-                f1 = res[0] & em
-                f2 = res[1] & em
-            if not (f1 | f2):
-                continue
-            empty_mask[nc] = em ^ (f1 | f2)
-            cbit = 1 << c
-            if f1:
-                m1 = masks[c]
-                for r in bits_of[f1]:
-                    left -= 1
-                    empty_mask[r] ^= cbit
-                    npr = possible[r] & m1
-                    if not npr:
-                        return False
-                    if npr != possible[r]:
-                        possible[r] = npr
-                        if empty_mask[r]:
-                            pend_r |= 1 << r
-            if f2:
-                m2 = not_masks[c]
-                for r in bits_of[f2]:
-                    left -= 1
-                    empty_mask[r] ^= cbit
-                    npr = possible[r] & m2
-                    if not npr:
-                        return False
-                    if npr != possible[r]:
-                        possible[r] = npr
-                        if empty_mask[r]:
-                            pend_r |= 1 << r
-    return left == 0
+            fixed = forced[line][em]
+            if fixed:
+                empty[line] ^= fixed
+                if not (empty[target] & required):
+                    return True
+                other |= fixed
+                bit = 1 << k
+                for j in bits_of[fixed]:
+                    empty[n - base + j] ^= bit
+        pending, other = other, 0
+        base = n - base
+    return not (empty[target] & required)
+
+
+class _ForcedCells(dict):
+    """Memoize deductions for one solution line and one set of link constraints."""
+
+    def __init__(self, n, domains, links):
+        self.full = (1 << n) - 1
+        self.domains = domains
+        self.links = links
+        self.bits = _binary_tables(n)[0]
+        _, self.masks, self.inverse, _, _, _, self.cache = _binary_meta(n)
+
+    def __missing__(self, em):
+        choices = self.links
+        for j in self.bits[self.full ^ em]:
+            choices &= self.domains[j]
+        if choices & (choices - 1):
+            a, b = _line_forced(choices, self.masks, self.inverse, len(self.domains), self.cache)
+            fixed = (a | b) & em
+        else:
+            fixed = em
+        self[em] = fixed
+        return fixed
 
 
 def _deduction_rating_fast(board, n, link_possible, n_links, zeros):
@@ -923,89 +810,45 @@ def binary_grid(rng, n, hard):
             m = (full ^ diff) if eq else diff
             link_info[edge_key] = (line, m)
             link_possible[line] &= m
-        base_possible = link_possible[:]
-        for r in range(n):
-            base = r * n
-            for c in range(n):
-                if solution[base + c] == 1:
-                    base_possible[r] &= masks[c]
-                    base_possible[n + c] &= masks[r]
-                else:
-                    base_possible[r] &= not_masks[c]
-                    base_possible[n + c] &= not_masks[r]
-        base_empty = [0] * (2 * n)
+        forced = []
+        for line, cells in enumerate(_lines(n)):
+            domains = [masks[j] if solution[i] == 1 else not_masks[j]
+                       for j, i in enumerate(cells)]
+            forced.append(_ForcedCells(n, domains, link_possible[line]))
+        blanks = [0] * (2 * n)
         zeros = 0
         for i in rng.sample(range(n * n), n * n):
-            sol_v = solution[i]
-            board[i] = 0
             r, c = divmod(i, n)
-            old_pr = base_possible[r]
-            old_pc = base_possible[n + c]
-            # Recompute only the two affected lines.
-            pr = link_possible[r]
-            rbase = r * n
-            for col in range(n):
-                v = board[rbase + col]
-                if v:
-                    pr &= masks[col] if v == 1 else not_masks[col]
-            pc = link_possible[n + c]
-            for row in range(n):
-                v = board[row * n + c]
-                if v:
-                    pc &= masks[row] if v == 1 else not_masks[row]
-            base_possible[r] = pr
-            base_possible[n + c] = pc
-            base_empty[r] |= 1 << c
-            base_empty[n + c] |= 1 << r
-            opp_c = not_masks[c] if sol_v == 1 else masks[c]
-            opp_r = not_masks[r] if sol_v == 1 else masks[r]
-            if (
-                not (pr & opp_c)
-                or not (pc & opp_r)
-                or _deduction_solvable(n, base_possible, base_empty, zeros + 1)
-            ):
+            rb, cb = 1 << r, 1 << c
+            blanks[r] |= cb
+            blanks[n + c] |= rb
+            if (forced[r][blanks[r]] & cb or forced[n + c][blanks[n + c]] & rb
+                    or _binary_recover(n, blanks, forced, r, cb)):
+                board[i] = 0
                 zeros += 1
                 if not hard and zeros >= target_zeros:
                     break
             else:
-                board[i] = sol_v
-                base_possible[r] = old_pr
-                base_possible[n + c] = old_pc
-                base_empty[r] ^= 1 << c
-                base_empty[n + c] ^= 1 << r
+                blanks[r] ^= cb
+                blanks[n + c] ^= rb
         if hard:
             for edge_key in list(links):
                 eq = links.pop(edge_key)
-                line_changed, _ = link_info[edge_key]
-                old_lp = link_possible[line_changed]
-                old_bp = base_possible[line_changed]
+                line, _ = link_info[edge_key]
                 new_lp = full
                 for ek in links:
                     ln, m = link_info[ek]
-                    if ln == line_changed:
+                    if ln == line:
                         new_lp &= m
-                # Recompute only the single line affected by removing this link.
-                new_bp = new_lp
-                if line_changed < n:
-                    rbase = line_changed * n
-                    for col in range(n):
-                        v = board[rbase + col]
-                        if v:
-                            new_bp &= masks[col] if v == 1 else not_masks[col]
+                old = forced[line]
+                forced[line] = _ForcedCells(n, old.domains, new_lp)
+                i, j = edge_key
+                ends = 3 << (i % n if j == i + 1 else i // n)
+                if _binary_recover(n, blanks, forced, line, ends):
+                    link_possible[line] = new_lp
                 else:
-                    col = line_changed - n
-                    for row in range(n):
-                        v = board[row * n + col]
-                        if v:
-                            new_bp &= masks[row] if v == 1 else not_masks[row]
-                link_possible[line_changed] = new_lp
-                base_possible[line_changed] = new_bp
-                if new_bp != old_bp and not _deduction_solvable(
-                    n, base_possible, base_empty, zeros
-                ):
                     links[edge_key] = eq
-                    link_possible[line_changed] = old_lp
-                    base_possible[line_changed] = old_bp
+                    forced[line] = old
         score = _deduction_rating_fast(board, n, link_possible, len(links), zeros)
         if best is None or score > best[0]:
             best = score, (board, solution, links)
@@ -1061,18 +904,22 @@ def roster_masks(n):
 def _crowns_cache(n):
     cands = tuple(rosters(n))
     nn = n * n
-    shift = (nn - 1).bit_length()
-    cell_mask = (1 << shift) - 1
+    # One immutable frontier entry per (destination, region). Reuse entries
+    # across failed maps instead of packing and unpacking them on every draw.
+    neighbors = _neighbors_table(n)
+    edges = []
+    for k in range(n):
+        entries = [(i, k) for i in range(nn)]
+        edges.append([tuple(entries[j] for j in row) for row in neighbors])
     swaps2 = [None] * len(cands)
-    return cands, nn, shift, cell_mask, swaps2
+    return cands, nn, edges, swaps2
 
 
-def _build_swaps2(ans, n, shift):
+def _build_swaps2(ans, n):
     s = []
     cols = [c % n for c in ans]
     for r1 in range(n):
         c1 = cols[r1]
-        v1 = (r1 + 1) << shift
         for r2 in range(r1 + 1, n):
             c2 = cols[r2]
             if r2 == r1 + 1:
@@ -1091,14 +938,13 @@ def _build_swaps2(ans, n, shift):
                     continue
                 if r2 + 1 < n and abs(c1 - cols[r2 + 1]) <= 1:
                     continue
-            s.append((v1, (r2 + 1) << shift, r1 * n + c2, r2 * n + c1))
+            s.append((r1, r2, r1 * n + c2, r2 * n + c1))
     return tuple(s)
 
 
 def crowns(rng, n=7):
     # Grow connected territories from a legal placement. Reject ambiguous maps.
-    candidates, nn, shift, cell_mask, swaps2 = _crowns_cache(n)
-    nbrs = _neighbors_table(n)
+    candidates, nn, edges, swaps2 = _crowns_cache(n)
     n_cands = len(candidates)
     k_cands = n_cands.bit_length()
     masks = None
@@ -1115,13 +961,12 @@ def crowns(rng, n=7):
         else:
             idx = randrange(n_cands)
         answer = candidates[idx]
-        regions = [0] * nn
+        regions = [None] * nn
         m = 0
         for k, i in enumerate(answer):
-            vs = (k + 1) << shift
-            regions[i] = vs
-            for j in nbrs[i]:
-                frontier[m] = vs | j
+            regions[i] = k
+            for entry in edges[k][i]:
+                frontier[m] = entry
                 m += 1
         left = nn - n
         if fast_rng:
@@ -1131,18 +976,15 @@ def crowns(rng, n=7):
                 while r >= m:
                     r = getrandbits(kb)
                 m -= 1
-                entry = frontier[r]
+                i, k = frontier[r]
                 frontier[r] = frontier[m]
-                i = entry & cell_mask
-                if not regions[i]:
-                    vs = entry - i
-                    regions[i] = vs
+                if regions[i] is None:
+                    regions[i] = k
                     left -= 1
-                    if left:
-                        for j in nbrs[i]:
-                            if not regions[j]:
-                                frontier[m] = vs | j
-                                m += 1
+                    for entry in edges[k][i]:
+                        if regions[entry[0]] is None:
+                            frontier[m] = entry
+                            m += 1
             while m:
                 kb = bit_len[m]
                 while getrandbits(kb) >= m:
@@ -1152,18 +994,15 @@ def crowns(rng, n=7):
             while left:
                 r = randrange(m)
                 m -= 1
-                entry = frontier[r]
+                i, k = frontier[r]
                 frontier[r] = frontier[m]
-                i = entry & cell_mask
-                if not regions[i]:
-                    vs = entry - i
-                    regions[i] = vs
+                if regions[i] is None:
+                    regions[i] = k
                     left -= 1
-                    if left:
-                        for j in nbrs[i]:
-                            if not regions[j]:
-                                frontier[m] = vs | j
-                                m += 1
+                    for entry in edges[k][i]:
+                        if regions[entry[0]] is None:
+                            frontier[m] = entry
+                            m += 1
             while m:
                 randrange(m)
                 m -= 1
@@ -1171,7 +1010,7 @@ def crowns(rng, n=7):
         # guarantees a second solution distinct from answer.
         sw = swaps2[idx]
         if sw is None:
-            sw = _build_swaps2(answer, n, shift)
+            sw = _build_swaps2(answer, n)
             swaps2[idx] = sw
         for v1, v2, c12, c21 in sw:
             a = regions[c12]
@@ -1184,12 +1023,12 @@ def crowns(rng, n=7):
                 masks = roster_masks(n)
             covers = [0] * n
             for i, region in enumerate(regions):
-                covers[(region >> shift) - 1] |= masks[i]
+                covers[region] |= masks[i]
             remaining = covers[0]
             for covered in covers[1:]:
                 remaining &= covered
             if remaining == (1 << idx):
-                return [(region >> shift) - 1 for region in regions], answer
+                return regions, answer
 
 
 def weave(rng, n):
@@ -1199,7 +1038,10 @@ def weave(rng, n):
     ]
     nbrs = _neighbors_table(n)
     steps = n * n * 4
-    if type(rng) is Random:
+    if type(rng) is Random and n <= 16:
+        # On these boards every square fits in a byte. Byte searches and
+        # reversals avoid scanning a Python object per square.
+        path = bytearray(path)
         getrandbits = rng.getrandbits
         bit_len = _bit_len()
         path_index = path.index
@@ -1217,7 +1059,9 @@ def weave(rng, n):
             while r >= m:
                 r = getrandbits(kb)
             k = path_index(opts[r]) + 1
-            path[k:] = path[: k - 1 : -1]
+            if k < len(path) - 1:
+                path[k:] = path[: k - 1 : -1]
+        return list(path)
     else:
         randrange = rng.randrange
         choice = rng.choice
@@ -1231,6 +1075,8 @@ def weave(rng, n):
 
 
 def turns(path):
+    if len(path) < 3:
+        return 0
     count = 0
     prev = path[1] - path[0]
     for i in range(2, len(path)):
@@ -1309,32 +1155,35 @@ def _rect_box(a, b, n):
     return mask, frozenset(cells)
 
 
-def patches(rng, n=6):
-    nn = n * n
-    rem_mask = (1 << nn) - 1
-    pieces = []
-    while rem_mask:
-        a = (rem_mask & -rem_mask).bit_length() - 1
+@lru_cache
+def _patch_starts(n):
+    # The first free square is always the top-left corner of its piece.
+    # Keep bottom-right corners in the original row-major sampling order.
+    starts = []
+    for a in range(n * n):
         ar, ac = divmod(a, n)
-        possible = []
-        m = rem_mask
-        while m:
-            lb = m & -m
-            b = lb.bit_length() - 1
-            m ^= lb
-            bc = b % n
-            if bc >= ac:
-                area = (b // n - ar + 1) * (bc - ac + 1)
-                if 2 <= area <= 6:
-                    box_mask, box = _rect_box(a, b, n)
-                    if (box_mask & rem_mask) == box_mask:
-                        possible.append((box_mask, box))
+        choices = []
+        for b in range(a + 1, n * n):
+            br, bc = divmod(b, n)
+            if bc >= ac and (br - ar + 1) * (bc - ac + 1) <= 6:
+                choices.append(_rect_box(a, b, n))
+        starts.append(choices)
+    return starts
+
+
+def patches(rng, n=6):
+    starts = _patch_starts(n)
+    remaining = (1 << (n * n)) - 1
+    pieces = []
+    while remaining:
+        bit = remaining & -remaining
+        a = bit.bit_length() - 1
+        possible = [pair for pair in starts[a] if pair[0] & remaining == pair[0]]
         if possible:
-            box_mask, piece = rng.choice(possible)
+            mask, piece = rng.choice(possible)
         else:
-            box_mask = 1 << a
-            piece = frozenset((a,))
-        rem_mask ^= box_mask
+            mask, piece = bit, frozenset((a,))
+        remaining ^= mask
         pieces.append(piece)
     clues = {rng.choice(sorted(p)): (len(p), shape(p, n)) for p in pieces}
     return clues, pieces
@@ -1493,35 +1342,13 @@ def sudoku_score(board, n):
 def rated_sudoku(rng, n, hard):
     best = None
     nn = n * n
-    target_zeros = int(nn * 0.55)
-    row_of, col_of, box_of, full, _, _ = _sudoku_meta(n)
+    target = nn if hard else (24 if n == 6 else int(nn * 0.55))
     for _ in range((4 if n <= 6 else 2) if hard else 1):
         solution = next(sudokus([0] * nn, rng))
-        board = list(solution)
-        rows = [full] * n
-        cols = [full] * n
-        boxes = [full] * n
-        empties = []
-        for i in rng.sample(range(nn), nn):
-            val = solution[i]
-            bit = 1 << (val - 1)
-            r = row_of[i]
-            c = col_of[i]
-            bx = box_of[i]
-            rows[r] ^= bit
-            cols[c] ^= bit
-            boxes[bx] ^= bit
-            board[i] = 0
-            if _sudoku_has_other_solution(board, n, i, val, rows, cols, boxes, empties):
-                board[i] = val
-                rows[r] |= bit
-                cols[c] |= bit
-                boxes[bx] |= bit
-            else:
-                empties.append(i)
-                if not hard and len(empties) >= target_zeros:
-                    break
-        score = sudoku_score(board, n) + len(empties)
+        board = _sudoku_clues(solution, rng.sample(range(nn), nn), n, target)
+        if not hard:
+            return board, solution, {}
+        score = sudoku_score(board, n) + board.count(0)
         if best is None or score > best[0]:
             best = score, (board, solution, {})
     return best[1]
@@ -1574,7 +1401,7 @@ def rated_crowns(rng, n, hard):
     )
 
 
-@lru_cache
+@lru_cache(maxsize=1024)
 def _patch_candidates(n, i, area):
     ir, ic = divmod(i, n)
     options = []

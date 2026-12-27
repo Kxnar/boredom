@@ -86,7 +86,11 @@ BENCH_CASES: tuple[tuple[str, int, str, int], ...] = (
 )
 
 STATE_FIELDS = (
+    "attempts",
     "board",
+    "fixed",
+    "pos",
+    "path",
     "solution",
     "links",
     "regions",
@@ -135,6 +139,8 @@ def _canonicalize_value(field: str, val):
         return list(val)
     if field == "rungs":
         return [[str(w), str(clue)] for w, clue in val]
+    if isinstance(val, (set, frozenset)):
+        return sorted(val)
     if isinstance(val, (list, tuple)):
         return list(val)
     return val
@@ -166,6 +172,8 @@ def state_sha256(g: Game) -> str:
 
 def generate_golden(seeds_per_mode: int = 5) -> dict:
     """Build golden SHA-256 table for every (game, size, difficulty) combination."""
+    if seeds_per_mode < 1:
+        raise ValueError("seeds_per_mode must be >= 1")
     entries = []
     for kind in ALL_GAMES:
         for size in SIZES[kind]:
@@ -197,13 +205,30 @@ def generate_golden(seeds_per_mode: int = 5) -> dict:
 
 def verify_golden(golden_data: dict) -> tuple[int, list[dict]]:
     """Verify live generator output against a saved golden SHA-256 snapshot."""
+    entries = golden_data.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("golden file contains no entries")
+    expected_modes = {
+        (kind, size, level)
+        for kind in ALL_GAMES
+        for size in SIZES[kind]
+        for level in LEVELS
+    }
+    seen_modes = set()
     checked = 0
     mismatches = []
-    for entry in golden_data["entries"]:
+    for entry in entries:
         kind = entry["game"]
         size = entry["size"]
         level = entry["difficulty"]
-        for seed, expected_hash in entry["hashes"].items():
+        hashes = entry.get("hashes")
+        if not isinstance(hashes, dict) or not hashes:
+            raise ValueError(f"golden mode {(kind, size, level)} has no seed hashes")
+        mode = (kind, size, level)
+        if mode not in expected_modes or mode in seen_modes:
+            raise ValueError(f"unexpected or duplicate golden mode {mode}")
+        seen_modes.add(mode)
+        for seed, expected_hash in hashes.items():
             g = Game(kind, seed, {"size": size, "difficulty": level})
             actual_hash = state_sha256(g)
             checked += 1
@@ -218,11 +243,16 @@ def verify_golden(golden_data: dict) -> tuple[int, list[dict]]:
                         "actual": actual_hash,
                     }
                 )
+    missing = expected_modes - seen_modes
+    if missing:
+        raise ValueError(f"golden file is missing {len(missing)} modes")
     return checked, mismatches
 
 
 def run_benchmarks(runs: int = 5, games_filter: set[str] | None = None) -> dict:
     """Run steady-state generator benchmarks after warmup."""
+    if runs < 1:
+        raise ValueError("runs must be >= 1")
     t_all = time.perf_counter()
     results = []
 
@@ -376,6 +406,18 @@ def main(argv: list[str] | None = None) -> int:
         cand_data = json.loads(args.compare[1].read_text())
         print(format_compare_table(base_data, cand_data))
         return 0
+
+    if args.runs < 1:
+        parser.error("--runs must be >= 1")
+    if args.golden_seeds < 1:
+        parser.error("--golden-seeds must be >= 1")
+    paths = [p for p in (args.save_golden, args.verify_golden, args.json_path) if p]
+    for i, path in enumerate(paths):
+        for other in paths[:i]:
+            if path.resolve() == other.resolve() or (
+                path.exists() and other.exists() and path.samefile(other)
+            ):
+                parser.error("golden input, golden output and benchmark JSON must be distinct")
 
     if args.save_golden is not None:
         t0 = time.perf_counter()

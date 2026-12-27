@@ -4,6 +4,7 @@ import { leaderboard } from "./page";
 interface Env {
   DB: D1Database;
   API_SECRET?: string;
+  DISCORD_API_SECRET?: string;
   SSH_HOST?: string;
   SSH_PORT?: string;
 }
@@ -24,13 +25,20 @@ const prefixes = [
 
 // timingSafeEqual needs equal lengths. Compare digests so that a wrong length
 // takes the same path as a wrong value instead of returning early.
-async function authorized(request: Request, secret?: string) {
-  if (!secret) return false;
-  const [actual, expected] = await Promise.all(
-    [request.headers.get("authorization") ?? "", `Bearer ${secret}`]
-      .map(value => crypto.subtle.digest("SHA-256", encoder.encode(value))),
-  );
-  return crypto.subtle.timingSafeEqual(actual, expected);
+async function caller(request: Request, env: Env) {
+  if (!env.API_SECRET) return null;
+  const separate = env.DISCORD_API_SECRET !== undefined;
+  if (separate && !env.DISCORD_API_SECRET) return null;
+  const [actual, ssh, discord] = await Promise.all([
+    request.headers.get("authorization") ?? "",
+    `Bearer ${env.API_SECRET}`,
+    ...(separate ? [`Bearer ${env.DISCORD_API_SECRET}`] : []),
+  ].map(value => crypto.subtle.digest("SHA-256", encoder.encode(value))));
+  const isSSH = crypto.subtle.timingSafeEqual(actual, ssh);
+  if (!separate) return isSSH ? "shared" : null;
+  const isDiscord = crypto.subtle.timingSafeEqual(actual, discord);
+  if (isSSH === isDiscord) return null;
+  return isSSH ? "ssh" : "discord";
 }
 
 // Real requests are under 1 KiB.
@@ -116,7 +124,8 @@ async function api(request: Request, url: URL, env: Env) {
   if (url.protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
     return json({ error: "HTTPS required" }, 403);
   }
-  if (!await authorized(request, env.API_SECRET)) return json({ error: "Unauthorized" }, 401);
+  const service = await caller(request, env);
+  if (!service) return json({ error: "Unauthorized" }, 401);
   const path = url.pathname;
   if (!["/v1/session", "/v1/recap", "/v1/compare", "/v1/attempts/start", "/v1/attempts/finish"].includes(path)) {
     return json({ error: "Unknown endpoint" }, 404);
@@ -137,6 +146,9 @@ async function api(request: Request, url: URL, env: Env) {
     return json({ error: "Invalid scope" }, 400);
   }
   const discord = scope !== "ssh";
+  if (service !== "shared" && (service === "discord") !== discord) {
+    return json({ error: "Invalid service scope" }, 403);
+  }
   const username = discord ? body.username : null;
   const cutoff = discord ? Date.parse(discordDay(now)) : now - hour;
   if (path === "/v1/recap") {
@@ -152,7 +164,7 @@ async function api(request: Request, url: URL, env: Env) {
     const today = discord ? discordDay(now) : new Date(now).toISOString().slice(0, 10);
     const { results } = await env.DB.prepare(`
       SELECT COALESCE(username, alias) AS alias, game, elapsed_ms, guesses, feedback
-      FROM players JOIN attempts ON player_id = players.id
+      FROM players CROSS JOIN attempts ON player_id = players.id
       WHERE day = ? AND scope = ? AND COALESCE(username, alias) IN (?, ?) AND status = 'won'
     `).bind(today, scope, first, second).all();
     return json({ day: today, wins: results });

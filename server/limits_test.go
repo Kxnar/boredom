@@ -421,3 +421,43 @@ func TestSecretsHiddenFromSameUser(t *testing.T) {
 	// Children are ordinary processes again after exec.
 	mustSSH(t, exec.Command("cat", "/proc/self/environ").Run())
 }
+
+func TestConnectionChurnBudget(t *testing.T) {
+	l := limitListener(nil, defaultLimits)
+	source := netip.MustParsePrefix("127.0.0.1/32")
+	now := time.Now()
+	for range 32 {
+		if !l.admitAt(source, now) {
+			t.Fatal("normal reconnect burst refused")
+		}
+		l.release(source)
+	}
+	if l.admitAt(source, now) {
+		t.Fatal("connection churn was not bounded")
+	}
+	if !l.admitAt(netip.MustParsePrefix("127.0.0.2/32"), now) {
+		t.Fatal("unrelated client lost its allowance")
+	}
+	if !l.admitAt(source, now.Add(time.Second/4)) {
+		t.Fatal("source did not refill")
+	}
+	if !l.admitAt(source, now.Add(10*time.Second)) || len(l.nextByIP) != 1 {
+		t.Fatal("expired budgets retained")
+	}
+}
+
+func TestGlobalConnectionBudget(t *testing.T) {
+	l := limitListener(nil, defaultLimits)
+	now := time.Now()
+	for i := range 128 {
+		addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, byte(i + 1)}), 32)
+		if !l.admitAt(addr, now) {
+			t.Fatal("burst refused early")
+		}
+		l.release(addr)
+	}
+	source := netip.MustParsePrefix("127.0.0.200/32")
+	if l.admitAt(source, now) || !l.admitAt(source, now.Add(time.Second/16)) {
+		t.Fatal("wrong global refill")
+	}
+}

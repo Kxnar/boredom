@@ -48,6 +48,29 @@ def solution(g):
     )
 
 
+class ReleaseData(unittest.TestCase):
+    def test_staged_bot_rejects_modified_word_pool(self):
+        import shutil
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            for name in ("discord_bot", "boredom"):
+                package = Path(td) / name
+                package.mkdir()
+                for source in (root / name).glob("*.py"):
+                    shutil.copyfile(source, package / source.name)
+            shutil.copytree(root / "boredom/data", Path(td) / "boredom/data")
+            command = [sys.executable, "-X", "utf8", "-c", "import discord_bot.__main__, boredom.collect"]
+            subprocess.run(command, cwd=td, check=True)
+            path = Path(td) / "boredom/data/wordle-5-guess.txt"
+            path.write_bytes(b"wrong" + path.read_bytes()[5:])
+            result = subprocess.run(command, cwd=td, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unexpected contents in wordle-5-guess.txt", result.stderr)
+
+
 class Games(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from test_archive import samples
@@ -377,6 +400,48 @@ class Games(unittest.IsolatedAsyncioTestCase):
             service.sessions[first_ticket].expires = 0
             await post("scores", {}, first_ticket, 401)
 
+    async def test_activity_confirmation_before_scores(self):
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        service.discord = AsyncMock(side_effect=[
+            {"access_token": "token"}, {"id": "42", "username": "ada"},
+            {"instance_id": "i", "users": ["42"], "location": {"guild_id": "13"}},
+        ])
+        with patch.object(service, "prewarm") as warm:
+            response = await service.login({"code": "mock", "instance": "i"})
+            session = service.sessions[json.loads(response.text)["ticket"]]
+            warm.assert_not_called()
+            await service.launch(session)
+            warm.assert_called_once_with(42, "ada")
+
+    async def test_activity_rechecks_expiry_after_wait(self):
+        from .activity import Session
+
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        session = Session(42, "i", time.monotonic() + 60)
+        service.remember(42, "i", 77, "binary")
+        with service.launching(42):
+            launch = asyncio.create_task(service.launch(session))
+            await asyncio.sleep(0)
+            session.expires = 0
+        with self.assertRaises(web.HTTPUnauthorized):
+            await launch
+        self.assertFalse(session.confirmed)
+
+    async def test_activity_sign_in_budget(self):
+        service = Activity(Arcade(Practice()), 111, 13, "secret", "bot")
+        service.discord = AsyncMock(side_effect=web.HTTPUnauthorized())
+        body = {"instance": "i", "code": "mock"}
+        with patch("discord_bot.activity.time.monotonic", return_value=1000) as clock:
+            for _ in range(30):
+                with self.assertRaises(web.HTTPUnauthorized):
+                    await service.login(body)
+            with self.assertRaises(web.HTTPTooManyRequests):
+                await service.login(body)
+            self.assertEqual(service.discord.await_count, 30)
+            clock.return_value += 0.5
+            with self.assertRaises(web.HTTPUnauthorized):
+                await service.login(body)
+
     async def test_activity_state_is_bounded(self):
         from . import activity
         from .activity import Session
@@ -417,11 +482,32 @@ class Games(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(service.sessions), [member, *strangers[-2:]])
             for session in service.sessions.values():
                 session.confirmed = True
-            newest = await login(8)
-            self.assertEqual(list(service.sessions), [*strangers[-2:], newest])
+            confirmed_before = list(service.sessions)
+            # When every slot holds a confirmed player, an unconfirmed arrival
+            # is declined instead of evicting an active player.
+            with self.assertRaises(web.HTTPServiceUnavailable):
+                await login(8)
+            self.assertEqual(list(service.sessions), confirmed_before)
+            # A player with a bot launch receipt is confirmed immediately and
+            # can take the oldest confirmed slot.
+            service.remember(10, "i-1", 77, "binary")
+            matched = await login(10)
+            self.assertTrue(service.sessions[matched].confirmed)
+            self.assertEqual(list(service.sessions), [*confirmed_before[1:], matched])
             clock.return_value += 3600
+            # Once confirmed sessions expire, a joining friend without a receipt
+            # can sign in and then confirm via launch.
             only = await login(9)
             self.assertEqual(list(service.sessions), [only])
+            service.discord = AsyncMock(
+                return_value={
+                    "instance_id": "i-1",
+                    "users": ["9"],
+                    "location": {"guild_id": "13", "channel_id": "77"},
+                }
+            )
+            await service.launch(service.sessions[only])
+            self.assertTrue(service.sessions[only].confirmed)
 
         round_ = SimpleNamespace(
             replay="r", revision=0, game=SimpleNamespace(kind="five"),
@@ -457,18 +543,41 @@ class Games(unittest.IsolatedAsyncioTestCase):
             for reply in replies:
                 self.assertEqual(reply.headers["X-Content-Type-Options"], "nosniff")
                 self.assertEqual(reply.headers["Referrer-Policy"], "no-referrer")
-                policy = reply.headers["Content-Security-Policy"]
+                self.assertNotIn("Content-Security-Policy", reply.headers)
+                policy = reply.headers["Content-Security-Policy-Report-Only"]
                 self.assertIn("default-src 'self'", policy)
+                self.assertIn("img-src 'self' data:", policy)
+                self.assertIn("object-src 'none'", policy)
+                self.assertIn("base-uri 'none'", policy)
+                self.assertIn("form-action 'none'", policy)
                 self.assertNotIn("unsafe", policy)
                 # Discord embeds the page in its own frame.
                 self.assertNotIn("frame-ancestors", policy)
                 self.assertNotIn("X-Frame-Options", reply.headers)
-            # default-src covers scripts and styles, so neither may be inline.
+            # default-src covers scripts and styles, so neither may be inline
+            # or loaded from another origin.
             self.assertNotIn("<style", page)
             self.assertNotIn(" style=", page)
             for tag in page.split("<script")[1:]:
                 attributes = tag.split(">")[0]
-                self.assertTrue("src=" in attributes or 'type="application/json"' in attributes)
+                self.assertTrue('src="./' in attributes or 'type="application/json"' in attributes)
+            for tag in page.split("<link")[1:]:
+                attributes = tag.split(">")[0]
+                if "stylesheet" in attributes:
+                    self.assertIn('href="./', attributes)
+
+            # Session cache in Arcade is bounded by age and count.
+            arcade = service.arcade
+            with patch.object(arcade, "SESSION_CACHE_LIMIT", 3):
+                for uid in range(5):
+                    arcade._cache_session(uid, "2026-12-08", {"alias": f"u{uid}", "attempts": {}})
+                self.assertEqual(len(arcade._sessions), 3)
+                self.assertEqual([k[0] for k in arcade._sessions], [2, 3, 4])
+                later = time.monotonic() + 301
+                with patch("discord_bot.arcade.time.monotonic", return_value=later):
+                    self.assertIsNone(arcade.cached_session(4, "2026-12-08"))
+                    arcade._cache_session(5, "2026-12-08", {"attempts": {}})
+                    self.assertEqual(list(arcade._sessions), [(5, "2026-12-08")])
 
             for body, status in [
                 (b"{", 400), (b"null", 400), (b"[]", 400), (b'"text"', 400),

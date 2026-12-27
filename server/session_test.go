@@ -77,6 +77,12 @@ func startArcadeWithLimits(t *testing.T, rank *ranking, idle time.Duration, conn
 	t.Setenv("BOREDOM_HISTORY", filepath.Join(dir, "history.db"))
 	path := filepath.Join(dir, "probe.py")
 	mustSSH(t, os.WriteFile(path, []byte(probe), 0600))
+	return startArchive(t, rank, idle, conns, perIP, path)
+}
+
+func startArchive(t *testing.T, rank *ranking, idle time.Duration, conns, perIP int, path string) *arcadeTest {
+	t.Helper()
+	dir := t.TempDir()
 	g, err := newGame("python3", path, rank)
 	mustSSH(t, err)
 	if cap(g.slots) != 12 || g.inputTimeout != 15*time.Minute {
@@ -330,4 +336,65 @@ func TestSSHInputOnlyTimeout(t *testing.T) {
 		t.Fatalf("input-only timer elapsed %v after last input", elapsed)
 	}
 	p.cleaned(t)
+}
+
+func TestSSHSlotDuringScoreCleanup(t *testing.T) {
+	saving := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	rank := fakeRanking(t, func(w http.ResponseWriter, path string, req finishRequest) {
+		switch path {
+		case "/v1/attempts/start":
+			fmt.Fprintf(w, `{"attempt_id":%q}`, req.AttemptID)
+			return
+		case "/v1/attempts/finish":
+			saving <- struct{}{}
+			<-unblock
+		}
+		writeSnapshot(w, req.Day)
+	})
+	a := startArcade(t, rank, 0)
+	defer close(unblock)
+	rankedProbe := strings.Replace(probe, "msg['snapshot'] is None", "msg['snapshot']", 1)
+	rankedProbe = strings.Replace(rankedProbe, "== 'practice'", "== 'ranked'", 1)
+	mustSSH(t, os.WriteFile(a.game.archive, []byte(rankedProbe), 0600))
+	c := a.connect(t)
+	p := openProbe(t, c)
+	p.ready(t)
+	mustSSH(t, c.Close())
+	select {
+	case <-saving:
+	case <-time.After(3 * time.Second):
+		t.Fatal("attempt was not closed")
+	}
+	for end := time.Now().Add(time.Second); len(a.game.slots) > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("exited game still holds a slot during HTTP cleanup")
+		}
+	}
+	id := rank.playerID(a.key.Marshal())
+	if reason := a.game.acquire(id); !strings.Contains(reason, "already") {
+		if reason == "" {
+			a.game.release(id)
+		}
+		t.Fatalf("ranked key was not reserved during cleanup: %q", reason)
+	}
+}
+
+func TestBoundedScoreCleanup(t *testing.T) {
+	g := &gameServer{slots: make(chan struct{}, 1), players: make(map[string]bool)}
+	for _, id := range []string{"first", "second"} {
+		if reason := g.acquire(id); reason != "" {
+			t.Fatal(reason)
+		}
+		g.gameExited(id)
+	}
+	if g.draining != 1 || g.acquire("third") == "" {
+		t.Fatal("unbounded cleanup")
+	}
+	g.release("second")
+	g.release("first")
+	if len(g.slots) != 0 || g.draining != 0 || len(g.players) != 0 {
+		t.Fatal("cleanup left a reservation")
+	}
+	g.shutdown()
 }

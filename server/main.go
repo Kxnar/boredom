@@ -92,6 +92,11 @@ func newGame(python, archive string, rank *ranking) (*gameServer, error) {
 		return nil, fmt.Errorf("%s is not a regular archive", archive)
 	}
 	g := &gameServer{python: python, archive: archive, rank: rank, players: make(map[string]bool)}
+	if filepath.Ext(archive) == ".pyz" {
+		if g.compiled, err = compileArchive(python, archive); err != nil {
+			return nil, err
+		}
+	}
 	return g, g.configure(defaultLimits)
 }
 

@@ -1,4 +1,4 @@
-import { names, publicBoards, type Category, type Row } from "./scores";
+import { names, publicBoard, type Category, type Row } from "./scores";
 
 function escapeHTML(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -105,9 +105,9 @@ export async function leaderboard(url: URL, db: D1Database, command: string, ctx
   const cache = caches.default;
   const cached = await cache.match(key);
   if (cached) return cached;
-  const boards = await publicBoards(db, day);
+  const rows = await publicBoard(db, day, category);
   const ttl = Math.min(60, 86400 - Math.floor(now.getTime() / 1000) % 86400);
-  const response = new Response(html(day, iso.slice(11, 19), command, category, boards[category].top), {
+  const response = new Response(html(day, iso.slice(11, 19), command, category, rows), {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": `public, max-age=${ttl}`,

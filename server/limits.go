@@ -47,9 +47,7 @@ func (l limits) validate() error {
 	return nil
 }
 
-// limitedListener counts connections as soon as the kernel hands them over.
-// The SSH library starts a goroutine and a 30 second handshake for every one
-// it is given, long before a game slot or even a key is involved.
+// limitedListener applies admission limits before SSH handshakes begin.
 type limitedListener struct {
 	net.Listener
 	max, perIP int
@@ -59,11 +57,14 @@ type limitedListener struct {
 	byIP     map[netip.Prefix]int
 	refused  int
 	reported time.Time
+	next     time.Time
+	nextByIP map[netip.Prefix]time.Time
+	sweep    time.Time
 }
 
 func limitListener(l net.Listener, limit limits) *limitedListener {
 	return &limitedListener{
-		Listener: l, max: limit.conns, perIP: limit.connsPerIP, byIP: make(map[netip.Prefix]int),
+		Listener: l, max: limit.conns, perIP: limit.connsPerIP, byIP: make(map[netip.Prefix]int), nextByIP: make(map[netip.Prefix]time.Time),
 	}
 }
 
@@ -82,16 +83,52 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 }
 
 func (l *limitedListener) admit(source netip.Prefix) bool {
+	return l.admitAt(source, time.Now())
+}
+
+// Charge successful admissions even if the client immediately reconnects.
+// Eight seconds of burst credit allows 32 connections per source and 128
+// overall. The global budget bounds the number of addresses between sweeps.
+func (l *limitedListener) admitAt(source netip.Prefix, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if (l.max > 0 && l.total >= l.max) || (l.perIP > 0 && l.byIP[source] >= l.perIP) {
+	const globalStep, sourceStep = time.Second / 16, time.Second / 4
+	deadline := now.Add(8 * time.Second)
+	next, local := l.next, l.nextByIP[source]
+	if next.Before(now) {
+		next = now
+	}
+	if local.Before(now) {
+		local = now
+	}
+	next, local = next.Add(globalStep), local.Add(sourceStep)
+	if (l.max > 0 && (l.total >= l.max || next.After(deadline))) ||
+		(l.perIP > 0 && (l.byIP[source] >= l.perIP || local.After(deadline))) {
 		l.refused++
 		// A flood must not become a flood of log lines, nor log addresses.
-		if now := time.Now(); now.Sub(l.reported) >= time.Minute {
+		if now.Sub(l.reported) >= time.Minute {
 			log.Printf("connection limit: refused %d since the last report, %d open", l.refused, l.total)
 			l.refused, l.reported = 0, now
 		}
 		return false
+	}
+	if l.max > 0 {
+		l.next = next
+	}
+	if l.perIP > 0 {
+		if !now.Before(l.sweep) {
+			for addr, expiry := range l.nextByIP {
+				if !expiry.After(now) {
+					delete(l.nextByIP, addr)
+				}
+			}
+			l.sweep = now.Add(8 * time.Second)
+		}
+		// Even when the global cap is disabled, bound retained history.
+		if len(l.nextByIP) >= 4096 && l.nextByIP[source].IsZero() {
+			return false
+		}
+		l.nextByIP[source] = local
 	}
 	l.total++
 	l.byIP[source]++
@@ -133,10 +170,7 @@ func (c *limitedConn) Close() error {
 	return err
 }
 
-// The games run as the same user as this process, which holds the API,
-// identity and seed secrets in its environment. Marking it undumpable stops
-// that user from reading its memory or /proc/<pid>/environ. The kernel clears
-// the flag on exec, so child processes are unaffected.
+// Keep the parent process private. The kernel resets this flag on exec.
 func protectSecrets() error {
 	return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
 }

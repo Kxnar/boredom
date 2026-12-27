@@ -40,6 +40,9 @@ type options struct {
 	Hold        time.Duration `json:"-"`
 	Timeout     time.Duration `json:"-"`
 	SourceIPs   int           `json:"source_ips"`
+	Abrupt      bool          `json:"abrupt,omitempty"`
+	ReadDelay   time.Duration `json:"read_delay_ns,omitempty"`
+	HoldMS      float64       `json:"hold_ms"`
 	Flood       int           `json:"flood,omitempty"`
 
 	source netip.Addr
@@ -68,10 +71,11 @@ var ansi = regexp.MustCompile(`\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|[()][A-Z0-9]|[=>
 // screen accumulates terminal output. The game redraws whole rows, so a
 // phrase within one row is always contiguous once escapes are removed.
 type screen struct {
-	mu   sync.Mutex
-	cond *sync.Cond
-	raw  bytes.Buffer
-	eof  bool
+	mu    sync.Mutex
+	cond  *sync.Cond
+	delay time.Duration
+	raw   bytes.Buffer
+	eof   bool
 }
 
 func newScreen() *screen {
@@ -81,6 +85,9 @@ func newScreen() *screen {
 }
 
 func (s *screen) Write(p []byte) (int, error) {
+	// Delay consumption, including the first frame. The SSH transport can
+	// still buffer data up to its receive window.
+	time.Sleep(s.delay)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.raw.Write(p)
@@ -189,7 +196,7 @@ func (o *options) play(n int, ready func(), release <-chan struct{}) (p player) 
 		}
 		return p
 	}
-	_ = raw.SetDeadline(time.Time{})
+	_ = raw.SetDeadline(time.Now().Add(4*o.Timeout + o.Hold))
 	p.handshake = time.Since(began)
 	client := gossh.NewClient(conn, chans, reqs)
 	defer client.Close()
@@ -199,6 +206,7 @@ func (o *options) play(n int, ready func(), release <-chan struct{}) (p player) 
 		return fail(err)
 	}
 	view := newScreen()
+	view.delay = o.ReadDelay
 	session.Stdout, session.Stderr = view, view
 	keys, err := session.StdinPipe()
 	if err != nil {
@@ -247,6 +255,14 @@ func (o *options) play(n int, ready func(), release <-chan struct{}) (p player) 
 
 	arrive()
 	<-release
+	if o.Abrupt {
+		// Simulate a lost client. There is no clean exit latency to report.
+		if err := raw.Close(); err != nil {
+			return fail(err)
+		}
+		p.outcome = accepted
+		return p
+	}
 	pressed := time.Now()
 	if _, err := io.WriteString(keys, "\x03"); err != nil {
 		return fail(err)
@@ -540,7 +556,13 @@ func main() {
 	flag.DurationVar(&o.Timeout, "timeout", 30*time.Second, "limit for each step")
 	flag.IntVar(&o.SourceIPs, "source-ips", 1, "spread clients over this many loopback addresses")
 	flag.IntVar(&o.Flood, "flood", 0, "first hold this many unauthenticated TCP connections")
+	flag.BoolVar(&o.Abrupt, "abrupt", false, "close the TCP stream instead of quitting")
+	flag.DurationVar(&o.ReadDelay, "read-delay", 0, "pause before consuming each terminal output chunk")
 	flag.Parse()
+	if o.Hold < 0 || o.ReadDelay < 0 || o.Timeout <= 0 {
+		log.Fatal("invalid duration")
+	}
+	o.HoldMS = millis(o.Hold)
 
 	host, port, err := net.SplitHostPort(o.Addr)
 	if err != nil {
@@ -577,7 +599,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if rep.Outcomes[errored] > 0 {
+	if rep.failed() {
 		os.Exit(1)
 	}
+}
+
+func (r *report) failed() bool {
+	return r.Outcomes[errored] > 0 ||
+		(r.Options.Rounds > 0 && r.Outcomes[accepted] == 0) ||
+		(r.LeakedFDs != nil && *r.LeakedFDs > 0) ||
+		(r.LeakedPID != nil && *r.LeakedPID > 0)
 }

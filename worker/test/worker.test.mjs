@@ -17,22 +17,67 @@ const start = (game = "binary") => ({
   ...session, game, puzzle_version: 1, attempt_id: randomUUID(),
 });
 const win = { status: "won", elapsed_ms: 1000, guesses: null };
-const sql = readdirSync("migrations").filter(f => f.endsWith(".sql")).sort()
+const migrationFiles = readdirSync("migrations").filter(f => f.endsWith(".sql")).sort();
+const loadMigrations = files => files
   .flatMap(f => readFileSync("migrations/" + f, "utf8").split(";")).filter(s => s.trim());
+const sql = loadMigrations(migrationFiles);
 const bundle = await build({
-  entryPoints: ["src/index.ts"], bundle: true, format: "esm", write: false,
+  // Generate the 1 MiB fixture in the isolate. Sending it over Miniflare's
+  // HTTP bridge can race the early 413 and fail the upload with EPIPE.
+  stdin: {
+    resolveDir: process.cwd(),
+    contents: `
+      import worker from "./src/index.ts";
+      export default {
+        async fetch(request, env, ctx) {
+          if (request.headers.has("x-test-large-body")) {
+            request = new Request(request, { body: "{}".padEnd(1024 * 1024) });
+          }
+          if (request.headers.has("x-test-counting-stream")) {
+            let pulled = 0;
+            let cancelled = false;
+            const body = new ReadableStream({
+              pull(controller) {
+                if (pulled >= 256 * 1024) {
+                  controller.close();
+                  return;
+                }
+                const chunk = new Uint8Array(4096).fill(0x20);
+                pulled += chunk.byteLength;
+                controller.enqueue(chunk);
+              },
+              cancel() {
+                cancelled = true;
+              },
+            });
+            const req = new Request(request.url, {
+              method: request.method,
+              headers: request.headers,
+              body,
+            });
+            const res = await worker.fetch(req, env, ctx);
+            const out = new Response(res.body, res);
+            out.headers.set("x-test-pulled-bytes", String(pulled));
+            out.headers.set("x-test-cancelled", String(cancelled));
+            return out;
+          }
+          return worker.fetch(request, env, ctx);
+        },
+      };`,
+  },
+  bundle: true, format: "esm", write: false,
   define: { "Date.now": "testClock" },
 });
 
-async function setup(t, { now = midnight + hour, secret = "test-only", host = "localhost", port = "" } = {}) {
+async function setup(t, { now = midnight + hour, secret = "test-only", discordSecret, host = "localhost", port = "", migrations = sql } = {}) {
   const mf = new Miniflare(convertV4MiniflareOptions({
-    compatibilityDate: "2026-12-01", modules: true, d1Databases: ["DB"],
+    compatibilityDate: "2026-12-01", cf: false, modules: true, d1Databases: ["DB"],
     script: `const testClock = () => ${now};\n` + bundle.outputFiles[0].text,
-    bindings: { API_SECRET: secret, SSH_HOST: host, SSH_PORT: port },
+    bindings: { API_SECRET: secret, ...(discordSecret && { DISCORD_API_SECRET: discordSecret }), SSH_HOST: host, SSH_PORT: port },
   }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
-  await db.batch(sql.map(s => db.prepare(s)));
+  await db.batch(migrations.map(s => db.prepare(s)));
   const get = path => mf.dispatchFetch(origin + path);
   async function post(route, body, expected = 200) {
     const response = await mf.dispatchFetch(origin + "/v1/" + route, {
@@ -396,8 +441,11 @@ test("bodies over 16 KiB are refused before parsing, with or without a length", 
   };
   const send = (body, extra = {}) => mf.dispatchFetch(origin + "/v1/session", { method: "POST", headers, body, ...extra });
   assert.equal((await send(padded(limit))).status, 200);
-  for (const body of [padded(limit + 1), "{".repeat(limit + 1), padded(1024 * 1024)]) {
-    const response = await send(body);
+  for (const response of [
+    await send(padded(limit + 1)),
+    await send("{".repeat(limit + 1)),
+    await send("{}", { headers: { ...headers, "x-test-large-body": "1" } }),
+  ]) {
     assert.equal(response.status, 413);
     assert.deepEqual(await response.json(), { error: "Request too large" });
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
@@ -412,6 +460,15 @@ test("bodies over 16 KiB are refused before parsing, with or without a length", 
   });
   assert.equal((await send(stream(limit), { duplex: "half" })).status, 200);
   assert.equal((await send(stream(limit + 1), { duplex: "half" })).status, 413);
+  // Oversized streams are cancelled once the limit is crossed instead of buffered in full.
+  const counted = await mf.dispatchFetch(origin + "/v1/session", {
+    method: "POST",
+    headers: { ...headers, "x-test-counting-stream": "1" },
+  });
+  assert.equal(counted.status, 413);
+  const pulled = Number(counted.headers.get("x-test-pulled-bytes"));
+  assert.ok(pulled > limit && pulled <= limit + 8192, `expected early cutoff, pulled ${pulled} bytes`);
+  assert.equal(counted.headers.get("x-test-cancelled"), "true");
   // The limit counts bytes, not characters.
   await post("session", { ...session, note: "é".repeat(limit / 2) }, 413);
   // Without the secret, the body is never read.
@@ -450,4 +507,86 @@ test("error responses cannot be sniffed as another type", async t => {
     await mf.dispatchFetch(origin + "/", { method: "POST" }), await mf.dispatchFetch(origin + "/v1/session", { headers })];
   assert.deepEqual(replies.map(r => r.status), [404, 404, 401, 200, 405, 405]);
   for (const reply of replies) assert.equal(reply.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("queries return identical results on a database without migration 0005", async t => {
+  const pre0005 = loadMigrations(migrationFiles.filter(f => f < "0005"));
+  assert.ok(pre0005.length < sql.length, "expected migration 0005 to exist");
+  const now = midnight + 12 * hour;
+  const oldDb = await setup(t, { now, migrations: pre0005 });
+  const newDb = await setup(t, { now, migrations: sql });
+  const scope = "discord:" + "1".repeat(64);
+  const alice = { day, player_id: "1".repeat(64), scope, username: "alice" };
+  const bob = { day, player_id: "2".repeat(64), scope, username: "bob" };
+  const sshA = { day, player_id: "a".repeat(64) };
+  const sshB = { day, player_id: "b".repeat(64) };
+  const attemptId = randomUUID();
+
+  async function exercise({ db, get, post }) {
+    const a1 = await post("session", sshA);
+    const a2 = await post("session", sshB);
+    await post("session", alice);
+    await post("session", bob);
+    await db.batch([
+      victory(db, sshA.player_id, "2025-12-31", "binary", 2500),
+      victory(db, sshB.player_id, day, "binary", 1200),
+      victory(db, alice.player_id, "2025-12-31", "binary", 1500),
+      victory(db, bob.player_id, "2025-12-31", "binary", 1500),
+      victory(db, alice.player_id, "2025-12-30", "crowns", 3000),
+      victory(db, alice.player_id, day, "ladder", 2000),
+      victory(db, bob.player_id, day, "ladder", 2000),
+    ]);
+    await post("attempts/start", { ...sshA, game: "binary", puzzle_version: 1, attempt_id: attemptId });
+    const finished = await post("attempts/finish", {
+      ...sshA, game: "binary", puzzle_version: 1, attempt_id: attemptId, status: "won", elapsed_ms: 1500, guesses: null,
+    });
+    const sortCompare = res => ({
+      ...res,
+      wins: [...res.wins].sort((a, b) => (a.alias + a.game).localeCompare(b.alias + b.game)),
+    });
+    return {
+      finished,
+      discordSession: await post("session", alice),
+      sshCompare: sortCompare(await post("compare", { first: a1.alias, second: a2.alias })),
+      discordCompare: sortCompare(await post("compare", { scope, first: "alice", second: "bob" })),
+      recap: await post("recap", { scope }),
+      homeHtml: await (await get("/")).text(),
+      binaryHtml: await (await get("/?game=binary")).text(),
+    };
+  }
+
+  const before = await exercise(oldDb);
+  // Pin expected values too: two equally wrong implementations must not pass.
+  assert.equal(before.finished.stats.streak, 2);
+  assert.equal(before.finished.stats.longest_streak, 2);
+  assert.equal(before.finished.boards.binary.me.rank, 2);
+  assert.equal(before.finished.attempts.binary.elapsed_ms, 1500);
+  assert.equal(before.discordSession.stats.streak, 3);
+  assert.deepEqual(before.discordSession.boards.ladder.top.map(row => row.rank), [1, 1]);
+  assert.equal(before.recap.streak, 2);
+  assert.deepEqual(before.recap.wins.map(w => [w.username, w.rank]), [["alice", 1], ["bob", 1]]);
+  assert.deepEqual(before.sshCompare.wins.map(w => w.elapsed_ms).sort((a,b) => a-b), [1200, 1500]);
+  assert.deepEqual(before.discordCompare.wins.map(w => w.alias), ["alice", "bob"]);
+  assert.ok(before.homeHtml.includes(before.finished.alias));
+  assert.ok(before.binaryHtml.includes(before.finished.alias));
+  assert.deepStrictEqual(before, await exercise(newDb));
+});
+
+test("separate service credentials bind each caller to its own scope", async t => {
+  const { mf } = await setup(t, { now: midnight + 18 * hour, discordSecret: "bot-only" });
+  const discord = { day, player_id: other.player_id, username: "ada", scope: "discord:" + "1".repeat(64) };
+  const call = async (key, body, route = "session") => {
+    const res = await mf.dispatchFetch(origin + "/v1/" + route, {
+      method: "POST", headers: { ...headers, authorization: "Bearer " + key }, body: JSON.stringify(body),
+    });
+    await res.text();
+    return res.status;
+  };
+  assert.equal(await call("test-only", discord), 403);
+  assert.equal(await call("bot-only", session), 403);
+  assert.equal(await call("test-only", discord, "recap"), 403);
+  assert.equal(await call("bot-only", {}, "compare"), 403);
+  assert.equal(await call("bot-only", discord), 200);
+  assert.equal(await call("test-only", session), 200);
+  assert.equal(await call("unknown", discord), 401);
 });

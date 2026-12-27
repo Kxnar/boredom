@@ -96,15 +96,113 @@ class IndependentSolverTests(unittest.TestCase):
         gp = Game("patches", "corrupt-pa", {"size": 4})
         self.assertFalse(vp.verify_patches_solution(gp.labels, gp.solution[:-1], 4)[0])
 
-        # Circuit: reverse path (violates checkpoint order)
+        # Circuit: reverse path (violates checkpoint order) and invalid walls
         gz = Game("circuit", "corrupt-ci", {"size": 4})
         self.assertFalse(
             vp.verify_circuit_solution(list(reversed(gz.solution)), gz.labels, gz.walls, 4)[0]
         )
+        self.assertFalse(
+            vp.verify_circuit_solution(gz.solution, gz.labels, gz.walls | {(0, 15)}, 4)[0]
+        )
+        self.assertFalse(
+            vp.verify_circuit_solution(gz.solution, gz.labels, gz.walls | {(-1, 0)}, 4)[0]
+        )
+
+        # Ladder: corrupted clue text must fail
+        gl = Game("ladder", "west", {"size": 7})
+        bad_rungs = list(gl.rungs)
+        bad_rungs[0] = (bad_rungs[0][0], "wrong clue")
+        self.assertFalse(vp.verify_ladder_solution(bad_rungs, gl.order, 7)[0])
 
         # Fusion: truncated move list leaves >1 tile
         gf = Game("fusion", "corrupt-fu", {"size": 4})
         self.assertFalse(vp.verify_fusion_solution(gf.board, gf.solution[:-1], 4)[0])
+
+    def test_five_seeded_variation_and_pinned_answers(self):
+        self.assertEqual(Game("five", "tea-1204").answer, "DUTCH")
+        self.assertEqual(Game("five", "west").answer, "TEDDY")
+        answers = {Game("five", f"distinct-{i}").answer for i in range(25)}
+        self.assertGreaterEqual(len(answers), 20)
+
+    def test_helper_edge_cases_and_missing_word_lists(self):
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        self.assertEqual(p.turns([]), 0)
+        self.assertEqual(p.turns([0]), 0)
+        self.assertEqual(p.turns([0, 1]), 0)
+        board12, sol12, links12 = p.binary_grid(random.Random(0), 12, False)
+        self.assertEqual(len(board12), 144)
+        self.assertEqual(len(sol12), 144)
+        ok, err = vp.verify_binary_solution(board12, links12, sol12, 12)
+        self.assertTrue(ok, err)
+
+        # Missing word list fails cleanly at import time without reading all lists.
+        repo = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td) / "boredom"
+            shutil.copytree(repo / "boredom", pkg)
+            (pkg / "data" / "wordle-5-mystery.txt").unlink()
+            res = subprocess.run(
+                [sys.executable, "-c", "import boredom.puzzles"],
+                cwd=td,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("FileNotFoundError", res.stderr)
+            self.assertIn("wordle-5-mystery.txt", res.stderr)
+
+    def test_cli_and_golden_guards(self):
+        import tempfile
+        from pathlib import Path
+        from bench import puzzle_bench as pb
+
+        with self.assertRaises(ValueError):
+            vp.run_suite(())
+        with self.assertRaises(SystemExit):
+            vp.main(["--games", ","])
+        with self.assertRaises(ValueError):
+            vp.run_suite(("five",), seeds_override=0)
+        with self.assertRaises(ValueError):
+            vp.run_suite(("five",), seeds_override=1, dates=-1)
+        with self.assertRaises(SystemExit) as cm:
+            vp.main(["--seeds", "0"])
+        self.assertEqual(cm.exception.code, 2)
+
+        with self.assertRaises(ValueError):
+            pb.generate_golden(seeds_per_mode=0)
+        with self.assertRaises(ValueError):
+            pb.run_benchmarks(runs=0)
+        with self.assertRaises(ValueError):
+            pb.verify_golden({"entries": []})
+        with self.assertRaises(ValueError):
+            pb.verify_golden({"entries": [{"game": "five", "size": 5, "difficulty": "Easy", "hashes": {"a": "b"}}]})
+
+        with tempfile.TemporaryDirectory() as td:
+            same = Path(td) / "golden.json"
+            with self.assertRaises(SystemExit) as cm:
+                pb.main(["--save-golden", str(same), "--verify-golden", str(same)])
+            self.assertEqual(cm.exception.code, 2)
+            with self.assertRaises(SystemExit) as cm:
+                pb.main(["--save-golden", str(same), "--golden-seeds", "0"])
+            self.assertEqual(cm.exception.code, 2)
+
+            same.write_text("keep this baseline")
+            alias = same.with_name("alias.json")
+            alias.hardlink_to(same)
+            with self.assertRaises(SystemExit):
+                pb.main(["--verify-golden", str(same), "--json", str(alias)])
+            self.assertEqual(same.read_text(), "keep this baseline")
+
+        # Golden state hash distinguishes Five attempt counts.
+        h4 = pb.state_sha256(Game("five", "west", {"attempts": 4}))
+        h8 = pb.state_sha256(Game("five", "west", {"attempts": 8}))
+        self.assertNotEqual(h4, h8)
 
 
 class FeedbackPropertyTests(unittest.TestCase):
@@ -376,57 +474,53 @@ class HintSoundnessTests(unittest.TestCase):
 
     @staticmethod
     def _snapshot(g: Game):
-        return (
-            g.board[:],
-            g.pos,
-            copy.deepcopy(g.history),
-            g.guesses[:],
-            g.pick,
-            g.path[:],
-            copy.deepcopy(getattr(g, "pieces", None)),
-            copy.deepcopy(getattr(g, "found", None)),
-            g.entry,
-            copy.deepcopy(getattr(g, "order", None)),
-            getattr(g, "stage", None),
-        )
+        return copy.deepcopy(vars(g))
 
     def test_hints_all_10_games_modes_non_mutating_and_no_spoilers(self):
         for kind in vp.ALL_GAMES:
             for level in prefs.LEVELS:
-                # Use default size for speed and full coverage of all 10 games x Easy/Hard
-                size = prefs.SEED_SIZES[kind][0]
-                with self.subTest(game=kind, size=size, difficulty=level):
-                    g = Game(kind, f"hs-{kind}-{level}", {"size": size, "difficulty": level})
-                    before = self._snapshot(g)
-                    result = hints.suggest(g)
-                    after = self._snapshot(g)
+                # Cover default size plus one alternate size where available.
+                sizes = list(dict.fromkeys((prefs.SEED_SIZES[kind][0], prefs.SIZES[kind][0])))
+                for size in sizes:
+                    with self.subTest(game=kind, size=size, difficulty=level):
+                        g = Game(kind, f"hs-{kind}-{size}-{level}", {"size": size, "difficulty": level})
+                        g.elapsed = 12.5
+                        before = self._snapshot(g)
+                        result = hints.suggest(g)
+                        after = self._snapshot(g)
 
-                    self.assertEqual(before, after, f"hints.suggest mutated {kind}")
-                    self.assertIsInstance(result, tuple)
-                    self.assertEqual(len(result), 2)
-                    self.assertTrue(all(isinstance(s, str) and s for s in result))
-                    self.assertTrue(
-                        result[1].endswith("?"),
-                        f"expected coaching question for {kind} {level}, got {result!r}",
-                    )
-                    joined = " ".join(result).upper()
-                    # Never reveal the solution/answer directly
-                    if kind == "five":
-                        self.assertNotIn(g.answer, joined)
-                    elif kind == "link":
-                        for name in g.names:
-                            self.assertNotIn(name, joined)
-                    elif kind == "ladder":
-                        for word, _ in g.rungs:
-                            self.assertNotIn(word, joined)
-                    elif kind == "trails":
-                        for word in g.words:
-                            self.assertNotIn(word, joined)
-                    else:
-                        self.assertNotRegex(
-                            joined,
-                            r"CROWN AT|[A-J]\d+ = |MERGE [A-Z]\d|MOVE (UP|DOWN|LEFT|RIGHT)",
+                        self.assertEqual(before, after, f"hints.suggest mutated {kind}")
+                        self.assertIsInstance(result, tuple)
+                        self.assertEqual(len(result), 2)
+                        self.assertTrue(all(isinstance(s, str) and s for s in result))
+                        self.assertTrue(
+                            result[1].endswith("?"),
+                            f"expected coaching question for {kind} {level}, got {result!r}",
                         )
+                        joined = " ".join(result).upper()
+                        # Never reveal the solution/answer directly
+                        if kind == "five":
+                            self.assertNotIn(g.answer, joined)
+                        elif kind == "link":
+                            for name in g.names:
+                                self.assertNotIn(name, joined)
+                        elif kind == "ladder":
+                            for word, _ in g.rungs:
+                                self.assertNotIn(word, joined)
+                        elif kind == "trails":
+                            for word in g.words:
+                                self.assertNotIn(word, joined)
+                        else:
+                            self.assertNotRegex(
+                                joined,
+                                r"CROWN AT|[A-J]\d+ = |MERGE [A-Z]\d|MOVE (UP|DOWN|LEFT|RIGHT)",
+                            )
+        # Hints reflect actual board state rather than returning a fixed generic string.
+        gb = Game("binary", "demo-42", {"size": 6})
+        first_hint = hints.suggest(gb)
+        move = p.binary_hint(gb.board, gb.links)
+        gb.board[move[0]] = move[1]
+        self.assertNotEqual(hints.suggest(gb), first_hint)
 
     def test_hints_flag_contradictions_and_dead_ends(self):
         # 1. Binary contradiction (place wrong value on an empty cell)
@@ -513,6 +607,111 @@ class HintSoundnessTests(unittest.TestCase):
             self.assertEqual(before, self._snapshot(gt))
             self.assertTrue(res[1].endswith("?"))
             self.assertIn("cannot finish", " ".join(res).lower())
+
+
+class DifficultyTests(unittest.TestCase):
+    def test_same_seed_ratings_and_mechanics(self):
+        for kind in vp.ALL_GAMES:
+            with self.subTest(kind=kind):
+                easy = None
+                for level in prefs.LEVELS:
+                    g = Game(kind, "2025-01-01", {
+                        "size": prefs.SIZES[kind][0], "difficulty": level,
+                    })
+                    metrics = vp.verify_instance(g)["metrics"]
+                    self.assertEqual(vp.difficulty_error(g, metrics, easy), "")
+                    easy = metrics
+
+    def test_lower_rating_fails_and_tie_passes(self):
+        g = Game("binary", "ties", {"size": 4, "difficulty": "Hard"})
+        metrics = vp.verify_instance(g)["metrics"]
+        self.assertEqual(vp.difficulty_error(g, metrics, metrics), "")
+        tougher = {**metrics, "deduction_rounds": metrics["deduction_rounds"] + 1}
+        self.assertIn("below Easy", vp.difficulty_error(g, metrics, tougher))
+
+    def test_dates_and_named_seeds_are_both_checked(self):
+        suite = vp.run_suite(("five",), seeds_override=2, dates=3, check_difficulty=True)
+        self.assertFalse(suite["failures"])
+        self.assertEqual([r["valid"] for r in suite["results"]], [5] * 6)
+
+
+class GenerationTests(unittest.TestCase):
+    def test_all_modes_match_daily_snapshot(self):
+        # Captured from 378f2b4. Check the aggregate per game so a changed
+        # puzzle is caught even if it still passes every rule check.
+        from hashlib import sha256
+        from bench.puzzle_bench import state_sha256
+
+        expected = {
+            "binary": "b99a97dae336c533cec6ff0c37afceb96c75518dc4b6b2fbc55e4d205e11d79d",
+            "sudoku": "19fa3f6ae336e10e4d12553662ea817337b9436a165e28a7f71e11c9f0eb3565",
+            "crowns": "b53953bb38efa52d95eb8f169cc2202b039476dc561eff1b941771e0a9dc709a",
+            "patches": "f0998280b8efaa40bbe2ec070b548ade7f09e7d0b951894cba3be123a44f95bd",
+            "circuit": "c6a91a42c9c523a32c3200bb2b77476b4d1e327ddce5a390401821240fe02d2e",
+            "fusion": "981674adc179ee69a6bf41b3698318a63a1b809dfe9444712899945fe009248c",
+            "trails": "7a6dab1c978b7534798cbb40971edecc507ece5e2a9e9319cc1bef5685477602",
+            "ladder": "4b06758f75f3363b1e087a3c1cc9fc17a840a5dba59aae2c627cadc8a5c32e3a",
+            "five": "2cb733c5ca0faa9a81d8565c8b42c8e8e59f017b3690ae7e956c1fa596e3bdef",
+            "link": "ac3ce4f58f315ab60baccce0cdcf98f37f6330cc54613975babdad2f55a7fa2e",
+        }
+        for kind in vp.ALL_GAMES:
+            with self.subTest(game=kind):
+                digest = sha256()
+                for n in prefs.SIZES[kind]:
+                    for level in prefs.LEVELS:
+                        g = Game(kind, "2025-01-18", {"size": n, "difficulty": level})
+                        digest.update(bytes.fromhex(state_sha256(g)))
+                self.assertEqual(digest.hexdigest(), expected[kind])
+
+    def test_sudoku_clue_deletions_against_all_four_by_four_completions(self):
+        # All 288 completions are cheap enough to filter directly. This checks
+        # individual clue decisions, including rejected deletions and ties.
+        solutions, _ = vp.solve_sudoku_dlx([0] * 16, 4, limit=289)
+        self.assertEqual(len(solutions), 288)
+        rng = random.Random(134)
+        for solution in solutions:
+            order = rng.sample(range(16), 16)
+            board = list(solution)
+            for i in order:
+                board[i] = 0
+                if any(other[i] != solution[i] and all(
+                    not v or v == other[j] for j, v in enumerate(board)
+                ) for other in solutions):
+                    board[i] = solution[i]
+            self.assertEqual(p._sudoku_clues(solution, order, 4, 16), board)
+
+    def test_binary_greedy_deletions(self):
+        # Replay the same random choices but test every change by full
+        # single-line deduction, without the generator's early exit.
+        for n in (4, 6):
+            for hard in (False, True):
+                rng = random.Random(n)
+                actual = p.binary_grid(random.Random(n), n, hard)
+                edges = [(i, j) for i in range(n * n)
+                         for j in sorted(vp._ortho_neighbors(i, n)) if i < j]
+                best = None
+                for _ in range(4 if hard else 1):
+                    solution = next(p.binary_search([0] * (n * n), {}, rng))
+                    board = list(solution)
+                    links = {(i, j): solution[i] == solution[j]
+                             for i, j in rng.sample(edges, n * n // 4 + 1)}
+                    for i in rng.sample(range(n * n), n * n):
+                        board[i] = 0
+                        if not vp.check_binary_human_solvable(board, links, n)[0]:
+                            board[i] = solution[i]
+                        if not hard and board.count(0) >= (30 if n == 6 else 10):
+                            break
+                    if hard:
+                        for edge in list(links):
+                            value = links.pop(edge)
+                            if not vp.check_binary_human_solvable(board, links, n)[0]:
+                                links[edge] = value
+                    _, rounds, _ = vp.check_binary_human_solvable(board, links, n)
+                    score = rounds * 3 + board.count(0) - len(links)
+                    if best is None or score > best[0]:
+                        best = score, (board, solution, links)
+                self.assertEqual(actual, best[1])
+                self.assertEqual(list(actual[2]), list(best[1][2]))
 
 
 if __name__ == "__main__":

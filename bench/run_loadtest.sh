@@ -19,6 +19,9 @@ Usage: bench/run_loadtest.sh [options]
   --ref REV               build the SSH server and game from another commit.
                           Repeat to compare several builds, alternating between
                           them at every level.
+  --abrupt                drop TCP after the board renders
+  --read-delay DURATION   wait before consuming each output chunk (e.g. 100ms)
+  --hold DURATION         hold all sessions before closing them (default 300ms)
   --unit-limits           run the server under deploy/boredom.service's MemoryMax
                           and TasksMax, in a transient user scope, and report
                           what the kernel charged to it
@@ -28,7 +31,7 @@ USAGE
 }
 
 levels="1 4 8 12 16" sessions=48 game=7 sources=1 flood=0 ranked=1 unit=0 out=
-refs=() limits=()
+refs=() limits=() clients=()
 while (($#)); do
     case $1 in
         --levels) levels=$2; shift 2 ;;
@@ -38,6 +41,8 @@ while (($#)); do
         --source-ips) sources=$2; shift 2 ;;
         --flood) flood=$2; shift 2 ;;
         --ref) refs+=("$2"); shift 2 ;;
+        --abrupt) clients+=(-abrupt); shift ;;
+        --read-delay | --hold) clients+=("-${1#--}" "$2"); shift 2 ;;
         --unit-limits) unit=1; shift ;;
         --unranked) ranked=0; shift ;;
         --out) out=$(realpath -m "$2"); shift 2 ;;
@@ -80,6 +85,11 @@ umask 077
 # Keep deployment credentials and personal settings away from everything below.
 unset "${!BOREDOM_@}" "${!CLOUDFLARE_@}" "${!CF_@}" "${!DISCORD_@}" "${!WRANGLER_@}"
 mkdir -p "$tmp"/{home,config,results}
+export TMPDIR="$tmp" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+# install.sh can fetch missing build inputs. Require a prepared offline tree.
+for name in answers extra_answers wordle-{4,5,6}-{guess,mystery}; do
+    [[ -s $root/boredom/data/$name.txt ]] || { echo "Prepare the word lists before benchmarking." >&2; exit 1; }
+done
 
 echo "Building in $tmp" >&2
 (cd "$root/server" && go build -o "$tmp/sshload" ./cmd/sshload)
@@ -134,7 +144,7 @@ print(*(x.getsockname()[1] for x in s))')
     code=
     for _ in {1..200}; do
         kill -0 "$worker_pid"
-        code=$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/session" || :)
+        code=$(curl -q -s --max-time 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/v1/session" || :)
         [[ $code == 401 ]] && break
         sleep 0.1
     done
@@ -164,6 +174,8 @@ for i in "${!builds[@]}"; do
         while IFS= read -r setting; do scope+=(-p "$setting"); done \
             < <(grep -E '^(MemoryMax|TasksMax)=' "$root/deploy/boredom.service")
     fi
+    # The parent may reach the readiness loop before the child redirects.
+    : >"$tmp/ssh-$i.log"
     TMPDIR="$build/homes" setsid "${scope[@]}" "$build/boredom-ssh" -listen 127.0.0.1:0 -archive "$build/boredom.pyz" \
         -host-key "$build/host_ed25519" -python "$(command -v python3)" "${flags[@]}" \
         >"$tmp/ssh-$i.log" 2>&1 </dev/null &
@@ -188,13 +200,14 @@ for level in $levels; do
         file=$(printf '%s/results/%03d.json' "$tmp" "$n")
         n=$((n + 1))
         "$tmp/sshload" -addr "${addrs[i]}" -server-pid "${servers[i]}" -concurrency "$level" \
-            -rounds "$rounds" -open-game "$game" -source-ips "$sources" -flood "$flood" -json >"$file" || status=1
+            -rounds "$rounds" -open-game "$game" -source-ips "$sources" -flood "$flood" "${clients[@]}" -json >"$file" || status=1
         left=$(find "${builds[i]}/homes" -mindepth 1 | wc -l)
+        if ((left)); then status=1; fi
         group=
         if ((unit)); then group=/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/${servers[i]}/cgroup"); fi
-        python3 - "$file" "${refs[i]}" "$left" "$group" <<'PY'
+        python3 - "$file" "${refs[i]}" "$left" "$group" "$ranked" "$game" <<'PY'
 import json, sys
-path, ref, left, group = sys.argv[1:]
+path, ref, left, group, ranked, game = sys.argv[1:]
 r = json.load(open(path))
 r = {"build": ref, "leftover_home_entries": int(left), **r}
 if group:
@@ -222,6 +235,8 @@ if c := r.get("cgroup"):
 if f := r.get("flood"):
     print(f'  flood: {f["opened"]} opened, {f["held_without_authenticating"]} held;'
           f' player during: {f["player_during_flood"]}, after: {f["player_after_flood"]}')
+if ranked == "1" and game and o.get("accepted", 0) != r.get("game_modes", {}).get("ranked", 0):
+    sys.exit("Expected ranked sessions, check the local score service.")
 for e in r.get("errors") or []:
     print("  " + e)
 PY

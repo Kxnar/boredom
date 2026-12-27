@@ -160,9 +160,10 @@ const migrations = readdirSync(path.join(worker, "migrations")).filter(f => f.en
   .flatMap(f => readFileSync(path.join(worker, "migrations", f), "utf8").split(";")).filter(s => s.trim());
 
 function label(route, sql) {
-  if (/PARTITION BY category/.test(sql)) return "rankings";
+  if (/PARTITION BY category/.test(sql) || (route === "session" && /CROSS JOIN/.test(sql))) return "rankings";
   if (/winning_days/.test(sql)) return "stats";
   if (/AVG\(elapsed_ms\)/.test(sql)) return "game times";
+  if (route === "session" && /FROM attempts WHERE player_id = \?1 AND day <= \?2/.test(sql)) return "player history";
   if (route === "compare") return "/v1/compare";
   if (route === "recap") return /numbered/.test(sql) ? "/v1/recap streak" : "/v1/recap wins";
   return null; // Primary-key lookups and writes.

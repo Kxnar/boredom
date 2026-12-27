@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -20,6 +22,7 @@ import (
 
 type gameServer struct {
 	python, archive string
+	compiled        *os.File
 	rank            *ranking
 	slots           chan struct{}
 	inputTimeout    time.Duration // without a keystroke
@@ -27,7 +30,8 @@ type gameServer struct {
 	maxTimeout      time.Duration
 
 	mu       sync.Mutex
-	players  map[string]bool
+	players  map[string]bool // ranked key -> still occupies a game slot
+	draining int
 	stopping bool
 	active   sync.WaitGroup
 }
@@ -38,7 +42,7 @@ func (g *gameServer) acquire(id string) string {
 	if g.stopping {
 		return "The arcade is shutting down."
 	}
-	if id != "" && g.players[id] {
+	if _, reserved := g.players[id]; id != "" && reserved {
 		return "This key already has an active ranked session."
 	}
 	select {
@@ -53,10 +57,27 @@ func (g *gameServer) acquire(id string) string {
 	}
 }
 
+// A reaped game no longer needs a PTY slot. Keep its ranked key reserved
+// until the Worker finishes, and bound outstanding cleanup to one extra wave.
+// If cleanup is already full, retain the original slot for backpressure.
+func (g *gameServer) gameExited(id string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.players[id] && g.draining < cap(g.slots) {
+		g.players[id] = false
+		g.draining++
+		<-g.slots
+	}
+}
+
 func (g *gameServer) release(id string) {
 	g.mu.Lock()
+	if id == "" || g.players[id] {
+		<-g.slots
+	} else {
+		g.draining--
+	}
 	delete(g.players, id)
-	<-g.slots
 	g.mu.Unlock()
 	g.active.Done()
 }
@@ -67,6 +88,9 @@ func (g *gameServer) shutdown() {
 	g.stopping = true
 	g.mu.Unlock()
 	g.active.Wait()
+	if g.compiled != nil {
+		g.compiled.Close()
+	}
 }
 
 func (g *gameServer) sessions(next ssh.Handler) ssh.Handler {
@@ -145,6 +169,18 @@ func controlPair() (net.Conn, *os.File, error) {
 	return conn, child, nil
 }
 
+// Set hard limits in the child before loading game code. Keep any stricter
+// inherited limits. CPU seconds exclude time waiting for the player's input.
+const launchGame = `
+import resource, runpy, sys
+for kind, cap in ((resource.RLIMIT_AS, 256 << 20), (resource.RLIMIT_CPU, 300),
+                  (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 128)):
+    resource.setrlimit(kind, tuple(cap if n == resource.RLIM_INFINITY else min(cap, n)
+                                  for n in resource.getrlimit(kind)))
+del sys.argv[0]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`
+
 func (g *gameServer) play(s ssh.Session, id string) error {
 	home, err := os.MkdirTemp("", "boredom-")
 	if err != nil {
@@ -156,7 +192,7 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 	defer cancel()
 	// Isolated mode ignores PYTHON* variables, the user's site-packages and
 	// the working directory, so only the archive and system Python are loaded.
-	cmd := exec.CommandContext(ctx, g.python, "-I", g.archive)
+	cmd := exec.CommandContext(ctx, g.python, "-I", "-S", "-c", launchGame)
 	// Let Python restore terminal modes on idle expiry, then force a stuck
 	// process to exit. Wait always reaps it.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -165,9 +201,7 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 	cmd.Env = []string{
 		"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=xterm-256color",
 		"HOME=" + home, "XDG_CONFIG_HOME=" + home, "SSH_CONNECTION=1",
-	}
-	if history := os.Getenv("BOREDOM_HISTORY"); history != "" {
-		cmd.Env = append(cmd.Env, "BOREDOM_HISTORY="+history)
+		"BOREDOM_HISTORY=" + g.historyPath(),
 	}
 	var control net.Conn
 	if g.rank != nil {
@@ -177,10 +211,18 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 		}
 		control = conn
 		cmd.ExtraFiles = []*os.File{child} // fd 3
+	}
+	archive := g.archive
+	if g.compiled != nil {
+		archive = fmt.Sprintf("/proc/self/fd/%d", 3+len(cmd.ExtraFiles))
+		cmd.ExtraFiles = append(cmd.ExtraFiles, g.compiled)
+	}
+	cmd.Args = append(cmd.Args, archive)
+	if control != nil {
 		cmd.Args = append(cmd.Args, "--hosted")
 	}
 	p, windows, _ := s.Pty()
-	master, err := pty.StartWithSize(cmd, windowSize(p.Window))
+	master, err := g.startGame(cmd, windowSize(p.Window))
 	if control != nil {
 		_ = cmd.ExtraFiles[0].Close()
 	}
@@ -204,6 +246,7 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 		defer func() {
 			cancel()
 			_ = control.Close()
+			g.gameExited(id)
 			<-finished
 		}()
 	}
@@ -248,4 +291,12 @@ func (g *gameServer) play(s ssh.Session, id string) error {
 			return err
 		}
 	}
+}
+
+// Keep the game's default history location relative to the original archive.
+func (g *gameServer) historyPath() string {
+	if path := os.Getenv("BOREDOM_HISTORY"); path != "" {
+		return path
+	}
+	return filepath.Join(filepath.Dir(g.archive), ".archive", "answers.db")
 }

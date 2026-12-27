@@ -15,6 +15,7 @@ import statistics
 import sys
 import time
 from collections import Counter, deque
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -884,7 +885,7 @@ def solve_crowns(
     return solutions, nodes
 
 
-def _crowns_forced_singles(regions: list[int] | tuple[int, ...], n: int) -> int:
+def _crowns_forced_singles(regions: list[int] | tuple[int, ...], n: int) -> tuple[int, int]:
     """Count how many crowns are forced purely by single-spot row/col/region deductions."""
     available = set(range(n * n))
     placed = 0
@@ -918,7 +919,7 @@ def _crowns_forced_singles(regions: list[int] | tuple[int, ...], n: int) -> int:
             and regions[cell] != freg
             and max(abs(cell // n - fr), abs(cell % n - fc)) > 1
         }
-    return placed
+    return placed, len(available)
 
 
 # ---------------------------------------------------------------------------
@@ -1109,7 +1110,15 @@ def verify_circuit_solution(
         return False, f"path length {len(path)} != {n2}"
     if len(set(path)) != n2 or min(path) < 0 or max(path) >= n2:
         return False, "path does not visit every cell once"
-    norm_walls = {(min(a, b), max(a, b)) for a, b in walls}
+    norm_walls = set()
+    for a, b in walls:
+        if not (0 <= a < n2 and 0 <= b < n2):
+            return False, f"wall out of bounds ({a}, {b})"
+        ra, ca = divmod(a, n)
+        rb, cb = divmod(b, n)
+        if abs(ra - rb) + abs(ca - cb) != 1:
+            return False, f"non-adjacent wall ({a}, {b})"
+        norm_walls.add((min(a, b), max(a, b)))
     for i in range(n2 - 1):
         a, b = path[i], path[i + 1]
         ra, ca = divmod(a, n)
@@ -1143,7 +1152,15 @@ def count_circuit_paths(
 ) -> dict[str, int | bool | float]:
     """Independent bounded Hamiltonian path counter for Circuit (Zip)."""
     n2 = n * n
-    norm_walls = {(min(a, b), max(a, b)) for a, b in walls}
+    norm_walls = set()
+    for a, b in walls:
+        if not (0 <= a < n2 and 0 <= b < n2):
+            return False, f"wall out of bounds ({a}, {b})"
+        ra, ca = divmod(a, n)
+        rb, cb = divmod(b, n)
+        if abs(ra - rb) + abs(ca - cb) != 1:
+            return False, f"non-adjacent wall ({a}, {b})"
+        norm_walls.add((min(a, b), max(a, b)))
     adj: list[tuple[int, ...]] = [
         tuple(
             j
@@ -1576,8 +1593,8 @@ def verify_ladder_solution(
     for w, clue in rungs:
         if len(w) != 4 or w not in clues_dict:
             return False, f"word {w!r} not in clues.txt"
-        if not clue:
-            return False, f"empty clue for {w}"
+        if not clue or clue.upper() != clues_dict[w]:
+            return False, f"missing or mismatched clue for {w}"
     for i in range(n - 1):
         if _hamming(words[i], words[i + 1]) != 1:
             return False, f"rungs {i} and {i+1} do not differ by 1 letter"
@@ -1670,7 +1687,11 @@ def verify_link(names: list[str], examples: list[str]) -> tuple[bool, str]:
 def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
     """Generate and independently verify a single puzzle instance."""
     g = Game(kind, seed, {"size": size, "difficulty": "Hard" if hard else "Easy"})
+    return verify_instance(g)
 
+
+def verify_instance(g: Game) -> dict:
+    kind, size = g.kind, g.n
     if kind == "binary":
         ok_sol, err = verify_binary_solution(g.board, g.links, g.solution, size)
         sols, nodes = solve_binary(g.board, g.links, size, limit=2)
@@ -1690,6 +1711,7 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
                 "link_count": len(g.links),
                 "solver_nodes": nodes,
                 "deduction_rounds": rounds,
+                "blanks": g.board.count(0),
                 "human_solvable": int(human_ok),
             },
         }
@@ -1708,6 +1730,7 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
                 "clue_density": sum(1 for v in g.board if v) / (size * size),
                 "solver_nodes": nodes,
                 "deduction_rounds": rounds,
+                "blanks": g.board.count(0),
                 "singles_unsolved": singles_left,
             },
         }
@@ -1716,7 +1739,7 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
         ok_sol, err = verify_crowns_solution(g.regions, g.solution, size)
         sols, nodes = solve_crowns(g.regions, size, limit=2)
         unique = len(sols) == 1 and sols[0] == tuple(g.solution)
-        forced = _crowns_forced_singles(g.regions, size)
+        forced, open_cells = _crowns_forced_singles(g.regions, size)
         min_reg = min(Counter(g.regions).values())
         valid = ok_sol and len(sols) >= 1
         return {
@@ -1726,6 +1749,7 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
             "metrics": {
                 "solver_nodes": nodes,
                 "forced_singles": forced,
+                "open_cells": open_cells,
                 "min_region_size": min_reg,
             },
         }
@@ -1838,7 +1862,7 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
         ok_sol, err = verify_five(g.answer, size)
         return {
             "valid": ok_sol,
-            "unique": True if ok_sol else False,
+            "unique": None,  # One stored target does not establish logical uniqueness.
             "error": err,
             "metrics": {
                 "distinct_letters": len(set(g.answer)),
@@ -1865,6 +1889,93 @@ def verify_game(kind: str, seed: str, size: int, hard: bool) -> dict:
 # ---------------------------------------------------------------------------
 # Aggregation and reporting
 # ---------------------------------------------------------------------------
+
+
+def difficulty_error(g: Game, metrics: dict, easy: dict | None) -> str:
+    """Check the documented mode mechanics, including ties in best-of-N ratings.
+
+    For Hard, easy contains the independently measured metrics for the same
+    size and seed. This is a generator contract, not a human difficulty scale.
+    """
+    kind, n = g.kind, g.n
+    if kind == "patches":
+        if not g.hard and metrics["hidden_shapes"]:
+            return "Easy hides a shape"
+        if g.hard:
+            for pos, (area, mark) in g.labels.items():
+                if mark:
+                    relaxed = {**g.labels, pos: (area, "")}
+                    if len(solve_patches(relaxed, n)[0]) == 1:
+                        return f"redundant shape at cell {pos}"
+    elif kind == "fusion":
+        if g.board.count(0) != (0 if g.hard else 2):
+            return "wrong number of holes"
+        if [v for v in g.board if v < 0] != ([] if g.hard else [-1]):
+            return "wrong operator tiles"
+    elif kind in ("ladder", "link"):
+        # Render to a memory buffer. These promises concern visible hints.
+        from boredom.screen import Canvas
+
+        canvas = Canvas(100, 40, "Midnight", "Sky", "Text")
+        if kind == "ladder":
+            g.stage = "ends"
+            g.order = g.middle[:]
+        canvas.words(g)
+        lines = ["".join(cell[0] for cell in row) for row in canvas.rows]
+        if kind == "link":
+            visible = any(f"{len(g.names[0])} letters" in line for line in lines)
+            if not visible:
+                return "missing answer length"
+        else:
+            for _, clue in (g.rungs[0], g.rungs[-1]):
+                if g.hard:
+                    clue = "".join("·" if c.lower() in "aeiou" else c for c in clue)
+                if not any(clue in line for line in lines):
+                    return f"incorrect end clue presentation: {clue}"
+    elif kind == "five":
+        # Submit a legal guess with a green, then violate it with another
+        # dictionary word. The actual target must still be playable.
+        words = sorted_guesses(n)
+        first = next(w for w in words if w != g.answer and w[0] == g.answer[0])
+        second = next(w for w in words if w[0] != g.answer[0])
+        for word in (first, second):
+            g.entry = word
+            g.submit()
+        if g.guesses != ([first] if g.hard else [first, second]):
+            return "previous hits enforced at wrong level"
+        g.entry = g.answer
+        g.submit()
+        if g.outcome != "won":
+            return "target rejected after previous hits"
+
+    if g.hard and easy is not None:
+        # The first candidate is shared. Hard can retain that candidate, so
+        # requiring a strict increase would incorrectly reject legitimate ties.
+        def rating(m):
+            if kind == "binary":
+                return 3 * m["deduction_rounds"] + m["blanks"] - m["link_count"]
+            if kind == "sudoku":
+                return m["deduction_rounds"] + 2 * m["singles_unsolved"] + m["blanks"]
+            if kind == "crowns":
+                return m["open_cells"], m["min_region_size"]
+            if kind == "ladder":
+                return m["order_disorder"]
+            return 0
+
+        if rating(metrics) < rating(easy):
+            return f"Hard rating {rating(metrics)} below Easy {rating(easy)}"
+        if kind in ("trails", "circuit") and metrics["path_turns"] < easy["path_turns"]:
+            return "Hard has fewer turns"
+        if kind == "circuit" and metrics["checkpoints"] > easy["checkpoints"]:
+            return "Hard has more checkpoints"
+        if kind == "trails" and metrics["distinct_letters"] > easy["distinct_letters"]:
+            return "Hard has fewer shared letters"
+    return ""
+
+
+@lru_cache
+def sorted_guesses(n: int) -> list[str]:
+    return sorted(load_wordle_lists(n)[1])
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -1896,14 +2007,21 @@ def run_suite(
     games: tuple[str, ...] = ALL_GAMES,
     seeds_override: int | None = None,
     quick: bool = False,
+    dates: int = 0,
+    check_difficulty: bool = False,
 ) -> dict:
     """Run independent verification across games, sizes, and difficulties."""
+    if not games:
+        raise ValueError("select at least one game")
+    if dates < 0 or (seeds_override is not None and seeds_override < 1):
+        raise ValueError("seeds_override must be >= 1 and dates must be >= 0")
     t0 = time.perf_counter()
     results: list[dict] = []
     failures: list[dict] = []
 
     for kind in games:
         for size in SIZES[kind]:
+            easy_metrics = {}
             for level in LEVELS:
                 hard = level == "Hard"
                 if seeds_override is not None:
@@ -1919,9 +2037,24 @@ def run_suite(
                 metric_lists: dict[str, list[float]] = {}
                 mode_t0 = time.perf_counter()
 
-                for idx in range(n_seeds):
-                    seed = f"verify-{idx}"
-                    res = verify_game(kind, seed, size, hard)
+                seeds = [f"verify-{i}" for i in range(n_seeds)]
+                seeds.extend((date(2025, 1, 1) + timedelta(days=i)).isoformat()
+                             for i in range(dates))
+                n_seeds = len(seeds)
+                difficulty_failures = 0
+                for seed in seeds:
+                    game = Game(kind, seed, {"size": size, "difficulty": level})
+                    res = verify_instance(game)
+                    if check_difficulty:
+                        error = difficulty_error(game, res["metrics"], easy_metrics.get(seed))
+                        if not hard:
+                            easy_metrics[seed] = res["metrics"]
+                        if error:
+                            difficulty_failures += 1
+                            failures.append({
+                                "game": kind, "size": size, "difficulty": level,
+                                "seed": seed, "error": error,
+                            })
                     if res["valid"]:
                         valid_count += 1
                     else:
@@ -1964,6 +2097,7 @@ def run_suite(
                     "difficulty": level,
                     "seeds": n_seeds,
                     "valid": valid_count,
+                    "difficulty_failures": difficulty_failures if check_difficulty else None,
                     "valid_pct": 100.0 * valid_count / n_seeds if n_seeds else 0.0,
                     "unique": unique_count if unique_applicable else None,
                     "unique_pct": (
@@ -1990,6 +2124,8 @@ def run_suite(
             "python": platform.python_version(),
             "platform": platform.platform(),
             "quick": quick,
+            "dates": dates,
+            "check_difficulty": check_difficulty,
             "seeds_override": seeds_override,
             "total_elapsed_s": round(total_elapsed, 3),
         },
@@ -2040,6 +2176,16 @@ def format_markdown_report(suite: dict) -> str:
             f"| {row['valid_pct']:.1f}% | {uniq} | {row.get('capped', 0)} | {key} |"
         )
     lines.append("")
+    if suite["meta"].get("check_difficulty"):
+        lines.append("Difficulty mismatches by mode")
+        lines.append("")
+        for row in suite["results"]:
+            if row["difficulty_failures"]:
+                lines.append(
+                    f"- {row['game']} {row['size']} {row['difficulty']} "
+                    f"{row['difficulty_failures']}/{row['seeds']}"
+                )
+        lines.append("")
     lines.append(
         f"Total elapsed: {suite['meta']['total_elapsed_s']:.2f}s | Failures: {len(suite['failures'])}"
     )
@@ -2070,15 +2216,18 @@ def render_patches_tiling(
     return "\n".join(rows + legend)
 
 
-def explain(kind: str, seed: str, size: int, hard: bool) -> str:
-    res = verify_game(kind, seed, size, hard)
+def explain(kind: str, seed: str, size: int, hard: bool, difficulty: bool = False) -> str:
+    g = Game(kind, seed, {"size": size, "difficulty": "Hard" if hard else "Easy"})
+    res = verify_instance(g)
     out = [
         f"{kind} {size}x{size} {'Hard' if hard else 'Easy'} seed={seed!r}",
         f"valid={res['valid']} unique={res['unique']} error={res['error']!r}",
         "metrics=" + json.dumps(res["metrics"], sort_keys=True),
     ]
+    if difficulty:
+        easy = verify_game(kind, seed, size, False)["metrics"] if hard else None
+        out.append("difficulty=" + (difficulty_error(g, res["metrics"], easy) or "ok"))
     if kind == "patches":
-        g = Game(kind, seed, {"size": size, "difficulty": "Hard" if hard else "Easy"})
         sols, _, _ = solve_patches(g.labels, size, limit=2)
         generated = set(g.solution)
         for i, sol in enumerate(sols, 1):
@@ -2099,6 +2248,10 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override seed count for every (game, size, difficulty) mode.",
     )
+    parser.add_argument("--dates", type=int, default=0,
+                        help="Also verify N consecutive daily seeds starting 2025-01-01.")
+    parser.add_argument("--difficulty", action="store_true",
+                        help="Check mode ratings, visible hints and gameplay restrictions.")
     parser.add_argument(
         "--quick",
         action="store_true",
@@ -2127,7 +2280,7 @@ def main(argv: list[str] | None = None) -> int:
         metavar="GAME:SIZE:LEVEL:SEED",
         default=None,
         help="Verify one puzzle and print its result; Patches also prints every "
-        "tiling found (up to two), e.g. patches:6:Easy:verify-3.",
+        "tiling found (up to two), e.g. patches:6:Easy:verify-40.",
     )
     args = parser.parse_args(argv)
 
@@ -2139,7 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--explain expects GAME:SIZE:LEVEL:SEED")
         if kind not in ALL_GAMES or size not in SIZES[kind] or level not in LEVELS:
             parser.error(f"invalid --explain target: {args.explain}")
-        print(explain(kind, seed, size, level == "Hard"))
+        print(explain(kind, seed, size, level == "Hard", args.difficulty))
         return 0
 
     games = (
@@ -2147,11 +2300,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.games
         else ALL_GAMES
     )
+    if not games:
+        parser.error("select at least one game")
     for g in games:
         if g not in ALL_GAMES:
             parser.error(f"Unknown game: {g}")
 
-    suite = run_suite(games=games, seeds_override=args.seeds, quick=args.quick)
+    if args.dates < 0 or (args.seeds is not None and args.seeds < 1):
+        parser.error("use a positive seed count and non-negative date count")
+    suite = run_suite(games=games, seeds_override=args.seeds, quick=args.quick,
+                      dates=args.dates, check_difficulty=args.difficulty)
 
     if args.json_path is not None:
         args.json_path.parent.mkdir(parents=True, exist_ok=True)

@@ -15,8 +15,7 @@ type shellChannel struct {
 	done    chan struct{} // closed once nothing reads the session's requests
 }
 
-// Any key can authenticate, and a channel that never asks for a shell does
-// not use a game slot. Bound them so one connection cannot pile them up.
+// Account for channels independently of game slots.
 const maxChannels = 8
 
 type channelCountKey struct{}
