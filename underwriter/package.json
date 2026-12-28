@@ -1,0 +1,14 @@
+{
+  "name": "boredom-underwriter",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit --strict --target es2020 --allowImportingTsExtensions app.ts && esbuild app.ts style.css --bundle --target=es2020 --outdir=dist && cp index.html dist/",
+    "test": "node --test --test-isolation=none game.test.js",
+    "simulate": "node simulate.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
