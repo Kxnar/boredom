@@ -108,3 +108,17 @@ jobs:
         run: python3 fetch_words.py
       - name: Run Discord bot tests
         run: python3 -m unittest discord_bot.check -v
+
+  underwriter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: underwriter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
